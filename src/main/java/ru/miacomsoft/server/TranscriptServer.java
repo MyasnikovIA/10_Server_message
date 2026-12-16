@@ -41,6 +41,7 @@ public class TranscriptServer {
             "Ты — корректор текста, полученного после распознавания речи (ASR). "
                     + "Исправь ошибки распознавания, пунктуацию и регистр. "
                     + "Не меняй смысл, не добавляй ничего от себя. Верни только итоговый текст.";
+    private volatile boolean ollamaKeepAlive = false;
 
     // ---- Слушатели новых финальных записей ----
     public interface FinalEntryListener {
@@ -55,9 +56,7 @@ public class TranscriptServer {
     }
 
     public void addFinalEntryListener(FinalEntryListener listener) {
-        if (listener != null) {
-            finalEntryListeners.add(listener);
-        }
+        if (listener != null) finalEntryListeners.add(listener);
     }
 
     public void removeFinalEntryListener(FinalEntryListener listener) {
@@ -66,9 +65,7 @@ public class TranscriptServer {
 
     private void notifyFinalEntry(String clientName, TranscriptEntry entry) {
         for (FinalEntryListener l : finalEntryListeners) {
-            try {
-                l.onFinalEntry(clientName, entry);
-            } catch (Throwable ignored) {}
+            try { l.onFinalEntry(clientName, entry); } catch (Throwable ignored) {}
         }
     }
 
@@ -79,11 +76,17 @@ public class TranscriptServer {
     public String getOllamaUrl() { return ollamaUrl; }
     public String getOllamaModel() { return ollamaModel; }
     public String getOllamaSystemPrompt() { return ollamaSystemPrompt; }
+    public boolean isOllamaKeepAlive() { return ollamaKeepAlive; }
 
     public void setOllamaConfig(String url, String model, String systemPrompt) {
+        setOllamaConfig(url, model, systemPrompt, this.ollamaKeepAlive);
+    }
+
+    public void setOllamaConfig(String url, String model, String systemPrompt, boolean keepAlive) {
         if (url != null && !url.trim().isEmpty()) this.ollamaUrl = url.trim();
         if (model != null && !model.trim().isEmpty()) this.ollamaModel = model.trim();
         if (systemPrompt != null) this.ollamaSystemPrompt = systemPrompt;
+        this.ollamaKeepAlive = keepAlive;
         saveLlmConfig();
     }
 
@@ -95,6 +98,7 @@ public class TranscriptServer {
             ollamaUrl = obj.optString("ollamaUrl", ollamaUrl);
             ollamaModel = obj.optString("ollamaModel", ollamaModel);
             ollamaSystemPrompt = obj.optString("ollamaSystemPrompt", ollamaSystemPrompt);
+            ollamaKeepAlive = obj.optBoolean("ollamaKeepAlive", ollamaKeepAlive);
         } catch (Exception e) {
             System.err.println("Ошибка загрузки llm_config.json: " + e.getMessage());
         }
@@ -106,6 +110,7 @@ public class TranscriptServer {
             obj.put("ollamaUrl", ollamaUrl);
             obj.put("ollamaModel", ollamaModel);
             obj.put("ollamaSystemPrompt", ollamaSystemPrompt);
+            obj.put("ollamaKeepAlive", ollamaKeepAlive);
             Files.writeString(LLM_CONFIG_PATH, obj.toString(2), StandardCharsets.UTF_8);
         } catch (Exception e) {
             System.err.println("Ошибка сохранения llm_config.json: " + e.getMessage());
@@ -113,7 +118,7 @@ public class TranscriptServer {
     }
 
     // ============================================================
-    //  Запуск / остановка
+    //  Жизненный цикл
     // ============================================================
 
     public void start() throws IOException {
@@ -130,21 +135,12 @@ public class TranscriptServer {
     }
 
     public void stop() {
-        if (server != null) {
-            server.stop(0);
-        }
-        if (gui != null) {
-            gui.dispose();
-        }
+        if (server != null) server.stop(0);
+        if (gui != null) gui.dispose();
     }
 
-    public Map<String, ClientSession> getClients() {
-        return clients;
-    }
-
-    public ClientSession getClient(String clientName) {
-        return clients.get(clientName);
-    }
+    public Map<String, ClientSession> getClients() { return clients; }
+    public ClientSession getClient(String clientName) { return clients.get(clientName); }
 
     public void clearClient(String clientName) {
         ClientSession session = clients.get(clientName);
@@ -159,6 +155,29 @@ public class TranscriptServer {
             session.clearEntries();
         }
         gui.refreshAllPanels();
+    }
+
+    /**
+     * Уведомить GUI, что текст записи изменился (перефразирование/объединение).
+     * ClientPanel перечитает session и перерисует текст.
+     */
+    public void notifyEntryChanged(String clientName) {
+        if (clientName == null) return;
+        if (gui != null) gui.updateClientPanel(clientName);
+    }
+
+    /**
+     * Удалить одну запись из сессии клиента (кнопка ✕ в LlmPanel и «Удалить все»).
+     */
+    public void removeEntry(String clientName, TranscriptEntry entry) {
+        if (clientName == null || entry == null) return;
+        ClientSession session = clients.get(clientName);
+        if (session == null) return;
+
+        session.removeEntry(entry);
+        if (gui != null) {
+            gui.updateClientPanel(clientName);
+        }
     }
 
     /**
@@ -196,7 +215,6 @@ public class TranscriptServer {
         @Override
         public void handle(HttpExchange exchange) throws IOException {
             String method = exchange.getRequestMethod();
-
             if (!"POST".equalsIgnoreCase(method)) {
                 exchange.sendResponseHeaders(405, -1);
                 return;
@@ -213,7 +231,6 @@ public class TranscriptServer {
 
             String message = requestBody.toString();
             String decodedMessage = java.net.URLDecoder.decode(message, StandardCharsets.UTF_8.name());
-
             String response = processMessage(decodedMessage);
 
             exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
@@ -235,7 +252,6 @@ public class TranscriptServer {
 
             String clientName = extractClientName(message);
             String text = extractText(message);
-
             if (clientName == null || text == null) {
                 return "ERROR: Invalid message format";
             }
@@ -244,17 +260,12 @@ public class TranscriptServer {
             session.updateActivity();
 
             if (isRecognized) {
-                // 1. Создаём финальную запись (один объект на всё приложение).
                 TranscriptEntry finalEntry = new TranscriptEntry(text, timestamp, false);
 
-                // 2. Передаём её в GUI (ClientPanel вставит в session и обновит UI).
                 if (gui != null) {
                     gui.addFinalTextWithEntry(clientName, finalEntry);
                 }
-
-                // 3. Уведомляем LlmPanel тем же самым объектом.
                 notifyFinalEntry(clientName, finalEntry);
-
                 return "OK: Recognized";
 
             } else if (isPartial) {
@@ -270,17 +281,14 @@ public class TranscriptServer {
         private String extractClientName(String message) {
             int firstBracket = message.indexOf(']');
             if (firstBracket == -1) return null;
-
             int secondBracket = message.indexOf(']', firstBracket + 1);
             if (secondBracket == -1) return null;
-
             return message.substring(firstBracket + 1, secondBracket);
         }
 
         private String extractText(String message) {
             int secondBracket = message.indexOf(']', message.indexOf(']') + 1);
             if (secondBracket == -1) return null;
-
             String text = message.substring(secondBracket + 1);
             return text != null ? text.trim() : null;
         }
@@ -290,10 +298,7 @@ public class TranscriptServer {
         try {
             TranscriptServer server = new TranscriptServer();
             server.start();
-
-            while (true) {
-                Thread.sleep(1000);
-            }
+            while (true) Thread.sleep(1000);
         } catch (Exception e) {
             System.err.println("Ошибка запуска сервера: " + e.getMessage());
             e.printStackTrace();

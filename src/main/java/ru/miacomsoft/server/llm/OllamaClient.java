@@ -13,28 +13,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * Потоковый клиент Ollama /api/chat (stream=true).
- *
- * Протокол: Ollama отвечает NDJSON — одна JSON-строка на чанк.
- *   {"message":{"role":"assistant","content":"..."},"done":false}
- *   ...
- *   {"message":{"role":"assistant","content":""},"done":true,...}
- *
- * Использование:
- *   OllamaClient c = new OllamaClient();
- *   c.chatStream(baseUrl, model, systemPrompt, userPrompt, new Callbacks() {
- *       public void onToken(String token) { ... }
- *       public void onDone(String fullText) { ... }
- *       public void onError(Throwable t) { ... }
- *   });
- *   ...
- *   c.cancel(); // прервать
- *
- * Один экземпляр клиента рассчитан на один активный запрос.
- * Для следующего запроса создайте новый экземпляр (или вызовите chatStream ещё раз
- * после завершения предыдущего).
+ * Потоковый клиент Ollama /api/chat (stream=true) + утилиты
+ * /api/tags (список моделей) и /api/generate (ping / load).
  */
 public final class OllamaClient {
 
@@ -61,30 +45,118 @@ public final class OllamaClient {
         return t != null && t.isAlive() && !cancelled;
     }
 
-    /** Прервать текущий запрос (потокобезопасно). */
+    /** Прервать текущий запрос. */
     public void cancel() {
         cancelled = true;
-
         InputStream is = currentStream;
         if (is != null) {
             try { is.close(); } catch (Exception ignored) {}
         }
-
         Thread t = worker;
-        if (t != null) {
-            t.interrupt();
-        }
+        if (t != null) t.interrupt();
     }
 
+    // ============================================================
+    //  Список моделей (синхронно, вызывать из SwingWorker)
+    // ============================================================
+
+    public static List<String> listModels(String baseUrl) throws IOException, InterruptedException {
+        if (baseUrl == null || baseUrl.trim().isEmpty()) {
+            throw new IOException("Ollama URL не задан");
+        }
+        String url = baseUrl.trim();
+        while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
+        url = url + "/api/tags";
+
+        HttpClient c = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .build();
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(5))
+                .GET()
+                .build();
+
+        HttpResponse<String> response = c.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw new IOException("HTTP " + response.statusCode() + ": " + response.body());
+        }
+
+        JSONObject json = new JSONObject(response.body());
+        JSONArray arr = json.optJSONArray("models");
+        List<String> result = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject m = arr.optJSONObject(i);
+                if (m == null) continue;
+                String name = m.optString("name", "");
+                if (!name.isEmpty()) result.add(name);
+            }
+        }
+        return result;
+    }
+
+    // ============================================================
+    //  Ping: загрузка модели в память + удержание (keep_alive=-1)
+    // ============================================================
+
     /**
-     * Отправить чат-запрос в Ollama в потоковом режиме.
-     *
-     * @param baseUrl      базовый URL, например "http://localhost:11434"
-     * @param model        имя модели, например "qwen2.5:3b"
-     * @param systemPrompt системный промпт (может быть null/пустым)
-     * @param userPrompt   пользовательский промпт (текст для обработки)
-     * @param cb           колбэки onToken/onDone/onError
+     * POST /api/generate с пустым промптом и keep_alive=-1.
+     * Загружает модель в память и удерживает её там (пока Ollama не остановят).
+     * Используется для "keep alive" флага: при включении — загрузить сразу,
+     * затем периодически повторять.
      */
+    public void ping(String baseUrl, String model, Callbacks cb) {
+        if (baseUrl == null || baseUrl.trim().isEmpty()) {
+            cb.onError(new IllegalArgumentException("Ollama URL не задан"));
+            return;
+        }
+        if (model == null || model.trim().isEmpty()) {
+            cb.onError(new IllegalArgumentException("Ollama модель не задана"));
+            return;
+        }
+        cancelled = false;
+
+        worker = new Thread(() -> {
+            try {
+                String url = baseUrl.trim();
+                while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
+                url = url + "/api/generate";
+
+                JSONObject body = new JSONObject();
+                body.put("model", model.trim());
+                body.put("keep_alive", -1);
+
+                HttpRequest request = HttpRequest.newBuilder()
+                        .uri(URI.create(url))
+                        .timeout(Duration.ofSeconds(60))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(
+                                body.toString(), StandardCharsets.UTF_8))
+                        .build();
+
+                HttpResponse<String> response =
+                        http.send(request, HttpResponse.BodyHandlers.ofString());
+
+                if (response.statusCode() != 200) {
+                    cb.onError(new IOException("Ollama HTTP " + response.statusCode()
+                            + ": " + response.body()));
+                    return;
+                }
+                cb.onDone("");
+            } catch (Throwable t) {
+                cb.onError(t);
+            }
+        }, "ollama-ping-worker");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    // ============================================================
+    //  Чат-стрим
+    // ============================================================
+
     public void chatStream(String baseUrl, String model, String systemPrompt,
                            String userPrompt, Callbacks cb) {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
@@ -108,10 +180,6 @@ public final class OllamaClient {
         worker.start();
     }
 
-    // ============================================================
-    //  Рабочий поток
-    // ============================================================
-
     private void runChat(String baseUrl, String model, String systemPrompt,
                          String userPrompt, Callbacks cb) {
         StringBuilder full = new StringBuilder();
@@ -121,9 +189,7 @@ public final class OllamaClient {
 
         try {
             String url = baseUrl.trim();
-            while (url.endsWith("/")) {
-                url = url.substring(0, url.length() - 1);
-            }
+            while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
             url = url + "/api/chat";
 
             JSONObject body = new JSONObject();
@@ -177,13 +243,11 @@ public final class OllamaClient {
                 try {
                     obj = new JSONObject(line);
                 } catch (Exception e) {
-                    // Некорректная строка — пропускаем, но не ломаемся.
                     continue;
                 }
 
                 if (obj.has("error")) {
-                    String err = obj.optString("error", "unknown error");
-                    cb.onError(new IOException("Ollama error: " + err));
+                    cb.onError(new IOException("Ollama error: " + obj.optString("error")));
                     return;
                 }
 
@@ -196,33 +260,20 @@ public final class OllamaClient {
                     }
                 }
 
-                boolean done = obj.optBoolean("done", false);
-                if (done) {
+                if (obj.optBoolean("done", false)) {
                     break;
                 }
             }
 
-            if (cancelledLocally || cancelled) {
-                // Пользователь отменил — отдаём то, что успели накопить.
-                cb.onDone(full.toString());
-            } else {
-                cb.onDone(full.toString());
-            }
+            cb.onDone(full.toString());
 
         } catch (InterruptedException ie) {
-            if (cancelled) {
-                // Нормальная отмена
-                cb.onDone(full.toString());
-            } else {
-                cb.onError(ie);
-            }
+            if (cancelled) cb.onDone(full.toString());
+            else cb.onError(ie);
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
-            if (cancelled) {
-                cb.onDone(full.toString());
-            } else {
-                cb.onError(t);
-            }
+            if (cancelled) cb.onDone(full.toString());
+            else cb.onError(t);
         } finally {
             try { if (reader != null) reader.close(); } catch (Exception ignored) {}
             try { if (is != null) is.close(); } catch (Exception ignored) {}

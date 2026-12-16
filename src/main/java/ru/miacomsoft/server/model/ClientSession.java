@@ -22,40 +22,32 @@ public class ClientSession {
         this.selectedEntriesInOrder = new LinkedHashSet<>();
     }
 
-    public String getClientName() {
-        return clientName;
-    }
-
-    public List<TranscriptEntry> getEntries() {
-        return entries;
-    }
-
-    public TranscriptEntry getCurrentPartialEntry() {
-        return currentPartialEntry;
-    }
-
-    public void setCurrentPartialEntry(TranscriptEntry entry) {
-        this.currentPartialEntry = entry;
-    }
-
-    public long getLastActivity() {
-        return lastActivity;
-    }
-
-    public void updateActivity() {
-        this.lastActivity = System.currentTimeMillis();
-    }
-
-    public boolean isActive() {
-        return active;
-    }
-
-    public void setActive(boolean active) {
-        this.active = active;
-    }
+    public String getClientName() { return clientName; }
+    public List<TranscriptEntry> getEntries() { return entries; }
+    public TranscriptEntry getCurrentPartialEntry() { return currentPartialEntry; }
+    public void setCurrentPartialEntry(TranscriptEntry entry) { this.currentPartialEntry = entry; }
+    public long getLastActivity() { return lastActivity; }
+    public void updateActivity() { this.lastActivity = System.currentTimeMillis(); }
+    public boolean isActive() { return active; }
+    public void setActive(boolean active) { this.active = active; }
 
     public void addEntry(TranscriptEntry entry) {
         entries.add(entry);
+        updateActivity();
+    }
+
+    /**
+     * Полностью удалить запись из сессии (используется кнопкой ✕ в LlmPanel
+     * и «Удалить все»). Убирает из entries, из selectedEntriesInOrder
+     * и сбрасывает currentPartialEntry, если совпало.
+     */
+    public void removeEntry(TranscriptEntry entry) {
+        if (entry == null) return;
+        entries.remove(entry);
+        if (entry == currentPartialEntry) {
+            currentPartialEntry = null;
+        }
+        selectedEntriesInOrder.remove(entry);
         updateActivity();
     }
 
@@ -69,9 +61,7 @@ public class ClientSession {
         StringBuilder sb = new StringBuilder();
         for (TranscriptEntry entry : entries) {
             if (!entry.isPartial()) {
-                if (sb.length() > 0) {
-                    sb.append("\n\n");
-                }
+                if (sb.length() > 0) sb.append("\n\n");
                 sb.append(entry.getText());
             }
         }
@@ -79,16 +69,12 @@ public class ClientSession {
     }
 
     public String getSelectedTextWithPrefix(String clientName) {
-        if (selectedEntriesInOrder.isEmpty()) {
-            return "";
-        }
+        if (selectedEntriesInOrder.isEmpty()) return "";
 
         StringBuilder sb = new StringBuilder();
         int count = 0;
         for (TranscriptEntry entry : selectedEntriesInOrder) {
-            if (count > 0) {
-                sb.append("\n\n");
-            }
+            if (count > 0) sb.append("\n\n");
             sb.append("[").append(clientName).append("]: ").append(entry.getText());
             count++;
         }
@@ -110,13 +96,9 @@ public class ClientSession {
     }
 
     public void toggleEntrySelection(TranscriptEntry entry) {
-        if (entry == null) {
-            return;
-        }
-
+        if (entry == null) return;
         boolean newState = !entry.isSelected();
         entry.setSelected(newState);
-
         if (newState) {
             selectedEntriesInOrder.add(entry);
         } else {
