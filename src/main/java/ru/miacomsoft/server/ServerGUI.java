@@ -21,8 +21,12 @@ public class ServerGUI extends JFrame {
     private JPopupMenu clientPopupMenu;
     private String selectedClientName;
 
+    private final LlmPanel llmPanel;
+    private static final String LLM_TAB_TITLE = "🤖 LLM";
+
     public ServerGUI(TranscriptServer server) {
         this.server = server;
+        this.llmPanel = new LlmPanel(server);
         initUI();
         refreshAllPanels();
     }
@@ -33,29 +37,23 @@ public class ServerGUI extends JFrame {
         setSize(1300, 850);
         setLocationRelativeTo(null);
 
-        // Основная панель
         JPanel mainPanel = new JPanel(new BorderLayout(10, 10));
         mainPanel.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
-        // Верхняя панель с информацией
         JPanel topPanel = createTopPanel();
         mainPanel.add(topPanel, BorderLayout.NORTH);
 
-        // Центральная панель с табами
         tabbedPane = new JTabbedPane();
         tabbedPane.setFont(new Font("Arial", Font.BOLD, 12));
         mainPanel.add(tabbedPane, BorderLayout.CENTER);
 
-        // Нижняя панель
         JPanel bottomPanel = createBottomPanel();
         mainPanel.add(bottomPanel, BorderLayout.SOUTH);
 
         add(mainPanel);
 
-        // Контекстное меню
         setupContextMenu();
 
-        // Таймер для обновления статуса
         Timer timer = new Timer(5000, e -> updateStatus());
         timer.start();
     }
@@ -88,7 +86,6 @@ public class ServerGUI extends JFrame {
         copyAllSelectedOrderButton.addActionListener(e -> copyAllSelectedFromAllClientsInOrder());
         rightPanel.add(copyAllSelectedOrderButton);
 
-        // Кнопка для копирования всех выбранных сообщений со всех клиентов
         JButton copyAllSelectedButton = new JButton("📋 Копировать выбранное со всех");
         copyAllSelectedButton.setBackground(new Color(0, 100, 200));
         copyAllSelectedButton.setForeground(Color.WHITE);
@@ -165,13 +162,17 @@ public class ServerGUI extends JFrame {
         clearAllItem.addActionListener(e -> clearAllClients());
         clientPopupMenu.add(clearAllItem);
 
-        // Добавляем обработчик кликов на табы
         tabbedPane.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
                 int index = tabbedPane.indexAtLocation(e.getX(), e.getY());
                 if (index != -1) {
-                    selectedClientName = tabbedPane.getTitleAt(index);
+                    String title = tabbedPane.getTitleAt(index);
+                    if (LLM_TAB_TITLE.equals(title)) {
+                        selectedClientName = null;
+                        return;
+                    }
+                    selectedClientName = title;
                     if (SwingUtilities.isRightMouseButton(e)) {
                         clientPopupMenu.show(tabbedPane, e.getX(), e.getY());
                     }
@@ -196,6 +197,9 @@ public class ServerGUI extends JFrame {
         SwingUtilities.invokeLater(() -> {
             tabbedPane.removeAll();
 
+            // Постоянная вкладка LLM — всегда первая.
+            tabbedPane.addTab(LLM_TAB_TITLE, llmPanel);
+
             Map<String, ClientSession> clients = server.getClients();
 
             if (clients.isEmpty()) {
@@ -219,32 +223,59 @@ public class ServerGUI extends JFrame {
         });
     }
 
-    public void addFinalText(String clientName, String text, String timestamp) {
-        SwingUtilities.invokeLater(() -> {
-            int index = tabbedPane.indexOfTab(clientName);
-            if (index != -1) {
-                Component component = tabbedPane.getComponentAt(index);
-                if (component instanceof ClientPanel) {
-                    ((ClientPanel) component).addFinalText(text, timestamp);
-                }
-            } else {
-                refreshAllPanels();
+    /**
+     * Финальная запись приходит из TranscriptServer.
+     * Тот же самый объект finalEntry уходит в ClientPanel.addFinalText(...)
+     * — ClientPanel кладёт его в session и обновляет UI.
+     */
+    public void addFinalTextWithEntry(String clientName, TranscriptEntry finalEntry) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> addFinalTextWithEntry(clientName, finalEntry));
+            return;
+        }
+
+        int index = tabbedPane.indexOfTab(clientName);
+        if (index == -1) {
+            // Новый клиент — создаём вкладку синхронно, чтобы не потерять запись
+            ClientSession session = server.getClient(clientName);
+            if (session == null) return;
+
+            ClientPanel panel = new ClientPanel(clientName, session);
+            tabbedPane.addTab(clientName, panel);
+            tabbedPane.revalidate();
+            tabbedPane.repaint();
+            panel.addFinalText(finalEntry);
+        } else {
+            Component component = tabbedPane.getComponentAt(index);
+            if (component instanceof ClientPanel) {
+                ((ClientPanel) component).addFinalText(finalEntry);
             }
-        });
+        }
     }
 
     public void updatePartialText(String clientName, String text) {
-        SwingUtilities.invokeLater(() -> {
-            int index = tabbedPane.indexOfTab(clientName);
-            if (index != -1) {
-                Component component = tabbedPane.getComponentAt(index);
-                if (component instanceof ClientPanel) {
-                    ((ClientPanel) component).updatePartialText(text);
-                }
-            } else {
-                refreshAllPanels();
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater(() -> updatePartialText(clientName, text));
+            return;
+        }
+
+        int index = tabbedPane.indexOfTab(clientName);
+        if (index == -1) {
+            // Новый клиент — создаём вкладку синхронно
+            ClientSession session = server.getClient(clientName);
+            if (session == null) return;
+
+            ClientPanel panel = new ClientPanel(clientName, session);
+            tabbedPane.addTab(clientName, panel);
+            tabbedPane.revalidate();
+            tabbedPane.repaint();
+            panel.updatePartialText(text);
+        } else {
+            Component component = tabbedPane.getComponentAt(index);
+            if (component instanceof ClientPanel) {
+                ((ClientPanel) component).updatePartialText(text);
             }
-        });
+        }
     }
 
     private void clearAllClients() {
@@ -318,8 +349,6 @@ public class ServerGUI extends JFrame {
         }
     }
 
-
-
     private void copyAllClientsText() {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
@@ -372,6 +401,7 @@ public class ServerGUI extends JFrame {
         int count = server.getClients().size();
         statusLabel.setText("🟢 Сервер активен | Клиентов: " + count);
     }
+
     private void copyAllSelectedFromAllClients() {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
@@ -413,7 +443,6 @@ public class ServerGUI extends JFrame {
         Map<String, ClientSession> clients = server.getClients();
         int totalSelected = 0;
 
-        // Проходим по всем клиентам
         for (Map.Entry<String, ClientSession> clientEntry : clients.entrySet()) {
             String clientName = clientEntry.getKey();
             ClientSession session = clientEntry.getValue();
@@ -424,13 +453,10 @@ public class ServerGUI extends JFrame {
                     sb.append("\n\n");
                 }
 
-                // Добавляем заголовок клиента
                 sb.append("=== Клиент: ").append(clientName).append(" ===\n\n");
 
-                // Добавляем выбранные сообщения в порядке выбора
                 for (int i = 0; i < selectedInOrder.size(); i++) {
                     TranscriptEntry transcriptEntry = selectedInOrder.get(i);
-                    // Исправлено: убрана лишняя скобка
                     sb.append("[").append(clientName).append("]: ").append(transcriptEntry.getText());
                     if (i < selectedInOrder.size() - 1) {
                         sb.append("\n\n");

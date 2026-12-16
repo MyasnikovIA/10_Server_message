@@ -3,6 +3,7 @@ package ru.miacomsoft.server;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.json.JSONObject;
 import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
 
@@ -12,22 +13,108 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class TranscriptServer {
     private static final int PORT = 8080;
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss");
+    private static final Path LLM_CONFIG_PATH = Paths.get("llm_config.json");
 
     private HttpServer server;
     private Map<String, ClientSession> clients;
     private ServerGUI gui;
 
+    // ---- Настройки Ollama ----
+    private volatile String ollamaUrl = "http://localhost:11434";
+    private volatile String ollamaModel = "qwen2.5:3b";
+    private volatile String ollamaSystemPrompt =
+            "Ты — корректор текста, полученного после распознавания речи (ASR). "
+                    + "Исправь ошибки распознавания, пунктуацию и регистр. "
+                    + "Не меняй смысл, не добавляй ничего от себя. Верни только итоговый текст.";
+
+    // ---- Слушатели новых финальных записей ----
+    public interface FinalEntryListener {
+        void onFinalEntry(String clientName, TranscriptEntry entry);
+    }
+
+    private final List<FinalEntryListener> finalEntryListeners = new CopyOnWriteArrayList<>();
+
     public TranscriptServer() {
         this.clients = new ConcurrentHashMap<>();
+        loadLlmConfig();
     }
+
+    public void addFinalEntryListener(FinalEntryListener listener) {
+        if (listener != null) {
+            finalEntryListeners.add(listener);
+        }
+    }
+
+    public void removeFinalEntryListener(FinalEntryListener listener) {
+        finalEntryListeners.remove(listener);
+    }
+
+    private void notifyFinalEntry(String clientName, TranscriptEntry entry) {
+        for (FinalEntryListener l : finalEntryListeners) {
+            try {
+                l.onFinalEntry(clientName, entry);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    // ============================================================
+    //  Ollama config
+    // ============================================================
+
+    public String getOllamaUrl() { return ollamaUrl; }
+    public String getOllamaModel() { return ollamaModel; }
+    public String getOllamaSystemPrompt() { return ollamaSystemPrompt; }
+
+    public void setOllamaConfig(String url, String model, String systemPrompt) {
+        if (url != null && !url.trim().isEmpty()) this.ollamaUrl = url.trim();
+        if (model != null && !model.trim().isEmpty()) this.ollamaModel = model.trim();
+        if (systemPrompt != null) this.ollamaSystemPrompt = systemPrompt;
+        saveLlmConfig();
+    }
+
+    private void loadLlmConfig() {
+        if (!Files.exists(LLM_CONFIG_PATH)) return;
+        try {
+            String raw = Files.readString(LLM_CONFIG_PATH, StandardCharsets.UTF_8);
+            JSONObject obj = new JSONObject(raw);
+            ollamaUrl = obj.optString("ollamaUrl", ollamaUrl);
+            ollamaModel = obj.optString("ollamaModel", ollamaModel);
+            ollamaSystemPrompt = obj.optString("ollamaSystemPrompt", ollamaSystemPrompt);
+        } catch (Exception e) {
+            System.err.println("Ошибка загрузки llm_config.json: " + e.getMessage());
+        }
+    }
+
+    private void saveLlmConfig() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ollamaUrl", ollamaUrl);
+            obj.put("ollamaModel", ollamaModel);
+            obj.put("ollamaSystemPrompt", ollamaSystemPrompt);
+            Files.writeString(LLM_CONFIG_PATH, obj.toString(2), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            System.err.println("Ошибка сохранения llm_config.json: " + e.getMessage());
+        }
+    }
+
+    // ============================================================
+    //  Запуск / остановка
+    // ============================================================
 
     public void start() throws IOException {
         server = HttpServer.create(new InetSocketAddress(PORT), 0);
@@ -38,7 +125,6 @@ public class TranscriptServer {
         System.out.println("Сервер запущен на порту " + PORT);
         System.out.println("Ожидание подключений...");
 
-        // Запускаем GUI
         gui = new ServerGUI(this);
         gui.setVisible(true);
     }
@@ -75,6 +161,37 @@ public class TranscriptServer {
         gui.refreshAllPanels();
     }
 
+    /**
+     * Все финальные записи всех клиентов в хронологическом порядке.
+     */
+    public List<ChronologicalEntry> getAllClientsEntriesChronological() {
+        List<ChronologicalEntry> result = new ArrayList<>();
+        for (Map.Entry<String, ClientSession> e : clients.entrySet()) {
+            String clientName = e.getKey();
+            for (TranscriptEntry entry : e.getValue().getEntries()) {
+                if (!entry.isPartial()) {
+                    result.add(new ChronologicalEntry(clientName, entry));
+                }
+            }
+        }
+        result.sort(Comparator.comparingLong(ce -> ce.entry.getCreatedAtMillis()));
+        return result;
+    }
+
+    public static final class ChronologicalEntry {
+        public final String clientName;
+        public final TranscriptEntry entry;
+
+        public ChronologicalEntry(String clientName, TranscriptEntry entry) {
+            this.clientName = clientName;
+            this.entry = entry;
+        }
+    }
+
+    // ============================================================
+    //  HTTP Handler
+    // ============================================================
+
     private class TranscriptHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange exchange) throws IOException {
@@ -85,7 +202,6 @@ public class TranscriptServer {
                 return;
             }
 
-            // Читаем тело запроса
             StringBuilder requestBody = new StringBuilder();
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(exchange.getRequestBody(), StandardCharsets.UTF_8))) {
@@ -98,10 +214,8 @@ public class TranscriptServer {
             String message = requestBody.toString();
             String decodedMessage = java.net.URLDecoder.decode(message, StandardCharsets.UTF_8.name());
 
-            // Обрабатываем сообщение
             String response = processMessage(decodedMessage);
 
-            // Отправляем ответ
             exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
             exchange.sendResponseHeaders(200, response.getBytes(StandardCharsets.UTF_8).length);
             try (OutputStream os = exchange.getResponseBody()) {
@@ -112,7 +226,6 @@ public class TranscriptServer {
         private String processMessage(String message) {
             String timestamp = LocalDateTime.now().format(TIME_FORMATTER);
 
-            // Определяем тип сообщения
             boolean isPartial = message.startsWith("[PARTIAL]");
             boolean isRecognized = message.startsWith("[RECOGNIZED]");
 
@@ -120,7 +233,6 @@ public class TranscriptServer {
                 return "ERROR: Unknown message type";
             }
 
-            // Извлекаем имя клиента и текст
             String clientName = extractClientName(message);
             String text = extractText(message);
 
@@ -128,19 +240,24 @@ public class TranscriptServer {
                 return "ERROR: Invalid message format";
             }
 
-            // Получаем или создаем сессию клиента
             ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
             session.updateActivity();
 
             if (isRecognized) {
-                // Финальный результат - заменяем частичную запись на финальную
+                // 1. Создаём финальную запись (один объект на всё приложение).
+                TranscriptEntry finalEntry = new TranscriptEntry(text, timestamp, false);
+
+                // 2. Передаём её в GUI (ClientPanel вставит в session и обновит UI).
                 if (gui != null) {
-                    gui.addFinalText(clientName, text, timestamp);
+                    gui.addFinalTextWithEntry(clientName, finalEntry);
                 }
+
+                // 3. Уведомляем LlmPanel тем же самым объектом.
+                notifyFinalEntry(clientName, finalEntry);
+
                 return "OK: Recognized";
 
             } else if (isPartial) {
-                // Частичный результат - обновляем текущую запись
                 if (gui != null) {
                     gui.updatePartialText(clientName, text);
                 }
@@ -151,7 +268,6 @@ public class TranscriptServer {
         }
 
         private String extractClientName(String message) {
-            // Формат: [PREFIX][clientName]text
             int firstBracket = message.indexOf(']');
             if (firstBracket == -1) return null;
 
@@ -175,7 +291,6 @@ public class TranscriptServer {
             TranscriptServer server = new TranscriptServer();
             server.start();
 
-            // Ждем завершения
             while (true) {
                 Thread.sleep(1000);
             }
