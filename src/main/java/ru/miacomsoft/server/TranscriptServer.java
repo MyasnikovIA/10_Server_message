@@ -12,10 +12,13 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.CodeSource;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -30,13 +33,11 @@ public class TranscriptServer {
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final Path LLM_CONFIG_PATH = Paths.get("llm_config.json");
 
-    // Старый дефолт (корректор ASR) — для миграции уже сохранённых llm_config.json
     private static final String OLD_DEFAULT_SYSTEM_PROMPT =
             "Ты — корректор текста, полученного после распознавания речи (ASR). "
                     + "Исправь ошибки распознавания, пунктуацию и регистр. "
                     + "Не меняй смысл, не добавляй ничего от себя. Верни только итоговый текст.";
 
-    // Новый дефолт (ассистент) — для чата
     private static final String NEW_DEFAULT_SYSTEM_PROMPT =
             "Ты — полезный ассистент. Отвечай на вопросы пользователя по существу, "
                     + "кратко и по делу. Если пользователь просит написать код — напиши код.";
@@ -45,21 +46,29 @@ public class TranscriptServer {
     private Map<String, ClientSession> clients;
     private ServerGUI gui;
 
-    // ---- Настройки Ollama: чат (ответы) ----
+    // ---- Ollama: чат ----
     private volatile String ollamaUrl = "http://localhost:11434";
     private volatile String ollamaModel = "qwen2.5:3b";
 
-    // ---- Настройки Ollama: перефразирование/объединение ----
+    // ---- Ollama: перефразирование ----
     private volatile String ollamaRephraseUrl = "";
     private volatile String ollamaRephraseModel = "";
     private volatile boolean ollamaRephraseSameUrl = true;
     private volatile boolean ollamaRephraseSameModel = true;
 
-    // ---- Системный промпт (ассистент) и keep-alive ----
+    // ---- Системный промпт и keep-alive ----
     private volatile String ollamaSystemPrompt = NEW_DEFAULT_SYSTEM_PROMPT;
     private volatile boolean ollamaKeepAlive = false;
 
-    // ---- Слушатели новых финальных записей ----
+    // ---- Govorilka (локальный TTS) ----
+    private volatile String govorilkaExePath = "";
+    private volatile String govorilkaVoice = "irina";
+    private volatile int govorilkaSpeed = 90;
+    private volatile int govorilkaPitch = 50;
+    private volatile int govorilkaVolume = 100;
+    private volatile boolean govorilkaAutoRead = false;
+
+    // ---- Слушатели ----
     public interface FinalEntryListener {
         void onFinalEntry(String clientName, TranscriptEntry entry);
     }
@@ -115,7 +124,7 @@ public class TranscriptServer {
     public String getOllamaSystemPrompt() { return ollamaSystemPrompt; }
     public boolean isOllamaKeepAlive() { return ollamaKeepAlive; }
 
-    // ---- Старые перегрузки (совместимость) ----
+    // ---- Старые перегрузки ----
 
     public void setOllamaConfig(String url, String model, String systemPrompt) {
         setOllamaConfig(url, model,
@@ -148,11 +157,89 @@ public class TranscriptServer {
         saveLlmConfig();
     }
 
+    // ============================================================
+    //  Govorilka config
+    // ============================================================
+
+    public String getGovorilkaExePath() { return govorilkaExePath; }
+    public String getGovorilkaVoice() { return govorilkaVoice; }
+    public int getGovorilkaSpeed() { return govorilkaSpeed; }
+    public int getGovorilkaPitch() { return govorilkaPitch; }
+    public int getGovorilkaVolume() { return govorilkaVolume; }
+    public boolean isGovorilkaAutoRead() { return govorilkaAutoRead; }
+
+    public void setGovorilkaAutoRead(boolean autoRead) {
+        this.govorilkaAutoRead = autoRead;
+        saveLlmConfig();
+    }
+
+    public void setGovorilkaConfig(String exePath, String voice,
+                                   int speed, int pitch, int volume) {
+        if (exePath != null) this.govorilkaExePath = exePath.trim();
+        if (voice != null) this.govorilkaVoice = voice.trim();
+        this.govorilkaSpeed = clamp(speed, 0, 100);
+        this.govorilkaPitch = clamp(pitch, 0, 100);
+        this.govorilkaVolume = clamp(volume, 0, 100);
+        saveLlmConfig();
+    }
+
+    public void setGovorilkaVoice(String voice) {
+        if (voice != null) {
+            this.govorilkaVoice = voice.trim();
+            saveLlmConfig();
+        }
+    }
+
+    public String getEffectiveGovorilkaExePath() {
+        if (govorilkaExePath != null && !govorilkaExePath.isBlank()) {
+            return govorilkaExePath.trim();
+        }
+
+        Path appDir = getAppDirectory();
+        Path c1 = appDir.resolve("Govorilka_cp").resolve("Govorilka_cp.exe");
+        if (Files.exists(c1)) return c1.toAbsolutePath().toString();
+
+        Path c2 = appDir.resolve("Govorilka_cp.exe");
+        if (Files.exists(c2)) return c2.toAbsolutePath().toString();
+
+        Path userDir = Paths.get(System.getProperty("user.dir", "."));
+        Path c3 = userDir.resolve("Govorilka_cp").resolve("Govorilka_cp.exe");
+        if (Files.exists(c3)) return c3.toAbsolutePath().toString();
+
+        Path c4 = userDir.resolve("Govorilka_cp.exe");
+        if (Files.exists(c4)) return c4.toAbsolutePath().toString();
+
+        return c3.toAbsolutePath().toString();
+    }
+
+    private static Path getAppDirectory() {
+        try {
+            CodeSource cs = TranscriptServer.class.getProtectionDomain().getCodeSource();
+            if (cs != null) {
+                URL loc = cs.getLocation();
+                if (loc != null && "file".equalsIgnoreCase(loc.getProtocol())) {
+                    Path p = Paths.get(loc.toURI());
+                    return p.getParent() != null ? p.getParent() : p;
+                }
+            }
+        } catch (URISyntaxException | RuntimeException ignored) { }
+        return Paths.get(System.getProperty("user.dir", ".")).toAbsolutePath();
+    }
+
+    private static int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
+    }
+
+    // ============================================================
+    //  Загрузка / сохранение llm_config.json
+    // ============================================================
+
     private void loadLlmConfig() {
         if (!Files.exists(LLM_CONFIG_PATH)) return;
         try {
             String raw = Files.readString(LLM_CONFIG_PATH, StandardCharsets.UTF_8);
             JSONObject obj = new JSONObject(raw);
+
             ollamaUrl = obj.optString("ollamaUrl", ollamaUrl);
             ollamaModel = obj.optString("ollamaModel", ollamaModel);
             ollamaRephraseUrl = obj.optString("ollamaRephraseUrl", ollamaRephraseUrl);
@@ -169,6 +256,13 @@ public class TranscriptServer {
             ollamaSystemPrompt = loadedPrompt;
 
             ollamaKeepAlive = obj.optBoolean("ollamaKeepAlive", ollamaKeepAlive);
+
+            govorilkaExePath = obj.optString("govorilkaExePath", govorilkaExePath);
+            govorilkaVoice = obj.optString("govorilkaVoice", govorilkaVoice);
+            govorilkaSpeed = clamp(obj.optInt("govorilkaSpeed", govorilkaSpeed), 0, 100);
+            govorilkaPitch = clamp(obj.optInt("govorilkaPitch", govorilkaPitch), 0, 100);
+            govorilkaVolume = clamp(obj.optInt("govorilkaVolume", govorilkaVolume), 0, 100);
+            govorilkaAutoRead = obj.optBoolean("govorilkaAutoRead", govorilkaAutoRead);
 
             if (migrated) {
                 saveLlmConfig();
@@ -190,6 +284,14 @@ public class TranscriptServer {
             obj.put("ollamaRephraseSameModel", ollamaRephraseSameModel);
             obj.put("ollamaSystemPrompt", ollamaSystemPrompt);
             obj.put("ollamaKeepAlive", ollamaKeepAlive);
+
+            obj.put("govorilkaExePath", govorilkaExePath);
+            obj.put("govorilkaVoice", govorilkaVoice);
+            obj.put("govorilkaSpeed", govorilkaSpeed);
+            obj.put("govorilkaPitch", govorilkaPitch);
+            obj.put("govorilkaVolume", govorilkaVolume);
+            obj.put("govorilkaAutoRead", govorilkaAutoRead);
+
             Files.writeString(LLM_CONFIG_PATH, obj.toString(2), StandardCharsets.UTF_8);
         } catch (Exception e) {
             System.err.println("Ошибка сохранения llm_config.json: " + e.getMessage());

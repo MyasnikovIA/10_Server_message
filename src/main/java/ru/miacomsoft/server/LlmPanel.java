@@ -1,11 +1,13 @@
 package ru.miacomsoft.server;
 
+import ru.miacomsoft.server.llm.GovorilkaSettingsDialog;
 import ru.miacomsoft.server.llm.OllamaClient;
 import ru.miacomsoft.server.llm.OllamaSettingsDialog;
 import ru.miacomsoft.server.llm.PromptPreset;
 import ru.miacomsoft.server.llm.PromptPresetDialog;
 import ru.miacomsoft.server.llm.PromptPresetStore;
 import ru.miacomsoft.server.model.TranscriptEntry;
+import ru.miacomsoft.server.tts.GovorilkaService;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -31,16 +33,19 @@ import java.util.regex.Pattern;
 /**
  * Вкладка «🤖 LLM» в ServerGUI.
  *
- * Стартовые пропорции:
- *   • правая панель «Ответ LLM (чат)» — 2/3 ширины;
- *   • оставшаяся 1/3 делится на 3 части:
- *       - «Источники (клиенты)» — 1/3 от оставшейся (1/9 экрана);
- *       - средняя панель — 2/3 от оставшейся (2/9 экрана).
- *
- * Прокрутка во время стриминга:
- *   • если пользователь внизу — скролл идёт за ответом;
- *   • если пользователь прокрутил вверх — позиция сохраняется,
- *     текст добавляется в фоне без «прыжков» вниз.
+ * Добавлено:
+ *   • кнопки управления озвучкой (Govorilka):
+ *       - ⚙ Настройки Govorilka;
+ *       - ☑ Автоозвучка (автоматически озвучивать ответ LLM);
+ *       - 🔊 Озвучить (последний ответ LLM);
+ *       - ⏹ Стоп озвучки (прерывает текущую озвучку);
+ *   • при включённой автоозвучке токены LLM поставляются в
+ *     GovorilkaService по мере поступления; предложения вырезаются
+ *     по границам (. ! ? …) или при начале блока кода ``` — блоки кода
+ *     не озвучиваются;
+ *   • после нажатия «Стоп озвучки» следующее сообщение снова озвучивается
+ *     (startStreaming() сбрасывает stopped);
+ *   • при выходе JVM shutdown-hook останавливает текущий процесс Govorilka_cp.exe.
  */
 public final class LlmPanel extends JPanel {
 
@@ -52,9 +57,17 @@ public final class LlmPanel extends JPanel {
 
     private final TranscriptServer server;
 
+    // ---- Озвучка ----
+    private final GovorilkaService govorilka = new GovorilkaService();
+    private JButton speakLastBtn;
+    private JButton stopSpeechBtn;
+    private JButton govorilkaSettingsBtn;
+    private JCheckBox autoReadCheck;
+    private Timer speechMonitorTimer;
+
     // ---- Сплиты ----
-    private JSplitPane outerSplit;   // источники | innerSplit
-    private JSplitPane innerSplit;   // средняя панель | чат LLM
+    private JSplitPane outerSplit;
+    private JSplitPane innerSplit;
     private boolean initialDividerApplied = false;
 
     // ---- Панель источников (слева) ----
@@ -130,6 +143,19 @@ public final class LlmPanel extends JPanel {
         chatFlushTimer.setRepeats(true);
         chatFlushTimer.start();
 
+        // Синхронизируем настройки Govorilka из TranscriptServer
+        syncGovorilkaFromServer();
+
+        // Таймер контроля кнопки «Стоп озвучки»
+        speechMonitorTimer = new Timer(300, e -> updateSpeechControls());
+        speechMonitorTimer.setRepeats(true);
+        speechMonitorTimer.start();
+
+        // Останавливаем Govorilka при выходе JVM
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try { govorilka.stop(); } catch (Exception ignored) {}
+        }, "llm-govorilka-shutdown"));
+
         if (server.isOllamaKeepAlive()) {
             pingModelNow();
             startKeepAliveTimer();
@@ -154,39 +180,24 @@ public final class LlmPanel extends JPanel {
         innerSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
                 buildLeftPanel(), buildRightChatPanel());
         innerSplit.setContinuousLayout(true);
-        innerSplit.setResizeWeight(0.25); // 1/4 от 8/9 = 2/9 экрана — средняя панель
+        innerSplit.setResizeWeight(0.25);
         innerSplit.setDividerSize(5);
 
         outerSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
                 deviceFilterPanel, innerSplit);
         outerSplit.setContinuousLayout(true);
-        outerSplit.setResizeWeight(1.0 / 9.0); // 1/9 экрана — источники
+        outerSplit.setResizeWeight(1.0 / 9.0);
         outerSplit.setDividerSize(5);
 
         add(outerSplit, BorderLayout.CENTER);
 
-        // Применяем стартовые пропорции один раз, когда у панели появится
-        // реальная ширина (после добавления вкладки в JTabbedPane и layout).
         addComponentListener(new ComponentAdapter() {
-            @Override
-            public void componentResized(ComponentEvent e) {
-                applyInitialDividersIfNeeded();
-            }
-
-            @Override
-            public void componentShown(ComponentEvent e) {
-                applyInitialDividersIfNeeded();
-            }
+            @Override public void componentResized(ComponentEvent e) { applyInitialDividersIfNeeded(); }
+            @Override public void componentShown(ComponentEvent e)   { applyInitialDividersIfNeeded(); }
         });
         SwingUtilities.invokeLater(this::applyInitialDividersIfNeeded);
     }
 
-    /**
-     * Стартовые пропорции:
-     *   источники = 1/9 ширины,
-     *   средняя   = 2/9 ширины,
-     *   чат LLM   = 6/9 = 2/3 ширины.
-     */
     private void applyInitialDividersIfNeeded() {
         if (initialDividerApplied) return;
         int w = getWidth();
@@ -299,6 +310,31 @@ public final class LlmPanel extends JPanel {
         ollamaSettingsBtn.addActionListener(e -> openOllamaSettings());
         header.add(ollamaSettingsBtn);
 
+        govorilkaSettingsBtn = new JButton("⚙ Настройки Govorilka");
+        govorilkaSettingsBtn.addActionListener(e -> openGovorilkaSettings());
+        header.add(govorilkaSettingsBtn);
+
+        autoReadCheck = new JCheckBox("Автоозвучка");
+        autoReadCheck.setOpaque(false);
+        autoReadCheck.setToolTipText("Автоматически озвучивать ответ LLM (без блоков кода)");
+        autoReadCheck.addActionListener(e -> {
+            boolean sel = autoReadCheck.isSelected();
+            server.setGovorilkaAutoRead(sel);
+        });
+        header.add(autoReadCheck);
+
+        speakLastBtn = new JButton("🔊 Озвучить");
+        speakLastBtn.setToolTipText("Озвучить последний ответ LLM (блоки кода не озвучиваются)");
+        speakLastBtn.addActionListener(e -> speakLastResponse());
+        header.add(speakLastBtn);
+
+        stopSpeechBtn = new JButton("⏹ Стоп озвучки");
+        stopSpeechBtn.setToolTipText(
+                "Прервать текущее произношение (следующий ответ снова озвучится, если автоозвучка включена)");
+        stopSpeechBtn.setEnabled(false);
+        stopSpeechBtn.addActionListener(e -> stopSpeech());
+        header.add(stopSpeechBtn);
+
         clearChatBtn = new JButton("🗑 Очистить историю чата");
         clearChatBtn.setToolTipText(
                 "Очистить сообщения чата и историю диалога LLM "
@@ -329,7 +365,6 @@ public final class LlmPanel extends JPanel {
         chatScrollPane.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         right.add(chatScrollPane, BorderLayout.CENTER);
 
-        // ---- Низ: статус + чипы вложений + поле ввода + Send/Stop + 📎 ----
         JPanel south = new JPanel(new BorderLayout(5, 5));
 
         responseStatusLabel = new JLabel("Готово к приёму ответа");
@@ -349,8 +384,7 @@ public final class LlmPanel extends JPanel {
                 BorderFactory.createLineBorder(new Color(180, 180, 180), 1, true),
                 new EmptyBorder(8, 8, 8, 8)));
         chatInputArea.addKeyListener(new KeyAdapter() {
-            @Override
-            public void keyPressed(KeyEvent e) {
+            @Override public void keyPressed(KeyEvent e) {
                 if (e.getKeyCode() == KeyEvent.VK_ENTER && !e.isShiftDown()) {
                     e.consume();
                     sendManualChat();
@@ -467,7 +501,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Список распознанных сообщений (средняя панель)
+    //  Список распознанных сообщений
     // ============================================================
 
     private void refreshEntriesFromServer() {
@@ -534,9 +568,7 @@ public final class LlmPanel extends JPanel {
 
     private void selectAllUnsent() {
         for (EntryRow r : entryRows) {
-            if (!r.entry.isSentToLlm() && !r.isRephrasing()) {
-                r.setSelected(true);
-            }
+            if (!r.entry.isSentToLlm() && !r.isRephrasing()) r.setSelected(true);
         }
     }
 
@@ -586,6 +618,9 @@ public final class LlmPanel extends JPanel {
             chatClient.cancel();
             chatClient = null;
         }
+        // Прерываем озвучку, если она ещё идёт
+        try { govorilka.stop(); } catch (Exception ignored) {}
+
         activeAssistantPanel = null;
         synchronized (activeResponseBuffer) { activeResponseBuffer.setLength(0); }
         chatDirty = false;
@@ -942,6 +977,12 @@ public final class LlmPanel extends JPanel {
         final long reqId = ++chatRequestId;
         chatStoppedByUser = false;
 
+        // Автоозвучка: стартуем потоковый режим Govorilka
+        final boolean autoRead = autoReadCheck != null && autoReadCheck.isSelected();
+        if (autoRead) {
+            try { govorilka.startStreaming(); } catch (Exception ignored) {}
+        }
+
         StringBuilder sys = new StringBuilder();
         String base = server.getOllamaSystemPrompt();
         if (base != null && !base.trim().isEmpty()) sys.append(base.trim());
@@ -978,10 +1019,16 @@ public final class LlmPanel extends JPanel {
                             activeResponseBuffer.append(token == null ? "" : token);
                         }
                         chatDirty = true;
+                        if (autoRead) {
+                            try { govorilka.feedStream(token); } catch (Exception ignored) {}
+                        }
                     }
                     @Override public void onDone(String fullText) {
                         SwingUtilities.invokeLater(() -> {
                             if (reqId != chatRequestId) return;
+                            if (autoRead) {
+                                try { govorilka.finishStream(); } catch (Exception ignored) {}
+                            }
                             boolean wasAtBottom = isChatAtBottom();
                             String result = fullText == null ? "" : fullText;
                             if (activeAssistantPanel != null) {
@@ -1011,6 +1058,9 @@ public final class LlmPanel extends JPanel {
                     @Override public void onError(Throwable error) {
                         SwingUtilities.invokeLater(() -> {
                             if (reqId != chatRequestId) return;
+                            if (autoRead) {
+                                try { govorilka.stop(); } catch (Exception ignored) {}
+                            }
                             String msg = error == null ? "unknown error" : error.getMessage();
                             if (activeAssistantPanel != null) {
                                 activeAssistantPanel.setText("**Ошибка:** " + msg);
@@ -1027,9 +1077,9 @@ public final class LlmPanel extends JPanel {
 
     private void stopChatLlm() {
         chatStoppedByUser = true;
-        if (chatClient != null) {
-            chatClient.cancel();
-        }
+        if (chatClient != null) chatClient.cancel();
+        // Прерываем и озвучку этого же ответа (если она шла)
+        try { govorilka.stop(); } catch (Exception ignored) {}
     }
 
     private void setChatRunning(boolean running) {
@@ -1047,6 +1097,8 @@ public final class LlmPanel extends JPanel {
         clearChatBtn.setEnabled(!running);
         copyLastBtn.setEnabled(!running);
         copyLastCodeBtn.setEnabled(!running);
+        if (speakLastBtn != null) speakLastBtn.setEnabled(!running);
+        if (govorilkaSettingsBtn != null) govorilkaSettingsBtn.setEnabled(!running);
     }
 
     // ============================================================
@@ -1060,9 +1112,7 @@ public final class LlmPanel extends JPanel {
         if (chatMessagesPanel.getComponentCount() > 0) {
             Component last = chatMessagesPanel.getComponent(
                     chatMessagesPanel.getComponentCount() - 1);
-            if (last instanceof Box.Filler) {
-                chatMessagesPanel.remove(last);
-            }
+            if (last instanceof Box.Filler) chatMessagesPanel.remove(last);
         }
         chatMessagesPanel.add(panel);
         chatMessagesPanel.add(Box.createVerticalGlue());
@@ -1072,7 +1122,6 @@ public final class LlmPanel extends JPanel {
         return panel;
     }
 
-    /** Находится ли скролл чата внизу (в пределах порога). */
     private boolean isChatAtBottom() {
         if (chatScrollPane == null) return true;
         JScrollBar bar = chatScrollPane.getVerticalScrollBar();
@@ -1099,14 +1148,11 @@ public final class LlmPanel extends JPanel {
         synchronized (activeResponseBuffer) {
             text = activeResponseBuffer.toString();
         }
-
         activeAssistantPanel.setText(text);
 
         if (wasAtBottom) {
             scrollChatToBottom();
         } else {
-            // Пользователь прокрутил вверх — не дёргаем скролл вниз,
-            // восстанавливаем прежнюю позицию после layout-обновления.
             SwingUtilities.invokeLater(() -> bar.setValue(savedValue));
         }
 
@@ -1259,6 +1305,92 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
+    //  Govorilka: настройки, озвучка, стоп
+    // ============================================================
+
+    private void syncGovorilkaFromServer() {
+        try {
+            govorilka.updateConfig(
+                    server.getEffectiveGovorilkaExePath(),
+                    server.getGovorilkaVoice(),
+                    server.getGovorilkaSpeed(),
+                    server.getGovorilkaPitch(),
+                    server.getGovorilkaVolume());
+        } catch (Throwable t) {
+            System.err.println("Govorilka updateConfig failed: " + t.getMessage());
+        }
+        if (autoReadCheck != null) {
+            try {
+                autoReadCheck.setSelected(server.isGovorilkaAutoRead());
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void updateSpeechControls() {
+        if (stopSpeechBtn == null) return;
+        boolean speaking = false;
+        try {
+            speaking = govorilka.isSpeaking();
+        } catch (Throwable ignored) {}
+        if (stopSpeechBtn.isEnabled() != speaking) {
+            stopSpeechBtn.setEnabled(speaking);
+        }
+    }
+
+    /**
+     * Озвучить последний полученный ответ LLM.
+     * Используем потоковый API (startStreaming + feedStream + finishStream) —
+     * он сам вызывает stop() и сбрасывает внутренний stopped, поэтому
+     * после предыдущей остановки снова работает.
+     */
+    private void speakLastResponse() {
+        String text = lastAssistantResponse;
+        if (text == null || text.isBlank()) {
+            JOptionPane.showMessageDialog(this,
+                    "Нет ответа LLM для озвучивания.",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        try {
+            govorilka.startStreaming();
+            govorilka.feedStream(text);
+            govorilka.finishStream();
+        } catch (Throwable t) {
+            JOptionPane.showMessageDialog(this,
+                    "Ошибка озвучки: " + t.getMessage(),
+                    "Ошибка", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void stopSpeech() {
+        try { govorilka.stop(); } catch (Exception ignored) {}
+    }
+
+    private void openGovorilkaSettings() {
+        GovorilkaSettingsDialog dlg = new GovorilkaSettingsDialog(
+                SwingUtilities.getWindowAncestor(this), server);
+        dlg.setVisible(true);
+        if (!dlg.isConfirmed()) return;
+
+        server.setGovorilkaConfig(
+                dlg.getResultExePath(),
+                dlg.getResultVoice(),
+                dlg.getResultSpeed(),
+                dlg.getResultPitch(),
+                dlg.getResultVolume());
+
+        govorilka.updateConfig(
+                dlg.getResultExePath(),
+                dlg.getResultVoice(),
+                dlg.getResultSpeed(),
+                dlg.getResultPitch(),
+                dlg.getResultVolume());
+
+        responseStatusLabel.setText("✓ Настройки Govorilka сохранены");
+        responseStatusLabel.setForeground(new Color(46, 125, 50));
+    }
+
+    // ============================================================
     //  Строка списка распознанных сообщений
     // ============================================================
 
@@ -1384,8 +1516,7 @@ public final class LlmPanel extends JPanel {
             textArea.setToolTipText("Клик — выбрать/снять выбор");
 
             MouseAdapter toggle = new MouseAdapter() {
-                @Override
-                public void mouseClicked(MouseEvent e) {
+                @Override public void mouseClicked(MouseEvent e) {
                     if (e.getButton() != MouseEvent.BUTTON1) return;
                     if (entry.isSentToLlm() || isRephrasing()) return;
                     setSelected(!isSelected());
@@ -1400,18 +1531,12 @@ public final class LlmPanel extends JPanel {
             refreshRowState();
         }
 
-        @Override
-        public Dimension getMaximumSize() {
+        @Override public Dimension getMaximumSize() {
             return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
         }
 
-        boolean isSelected() {
-            return checkBox.isSelected();
-        }
-
-        boolean isRephrasing() {
-            return rephrasing;
-        }
+        boolean isSelected() { return checkBox.isSelected(); }
+        boolean isRephrasing() { return rephrasing; }
 
         void setSelected(boolean sel) {
             if (entry.isSentToLlm() || isRephrasing()) sel = false;
@@ -1468,9 +1593,7 @@ public final class LlmPanel extends JPanel {
             repaint();
         }
 
-        void updateSentState() {
-            refreshRowState();
-        }
+        void updateSentState() { refreshRowState(); }
 
         void updateText() {
             textArea.setText(entry.getText());

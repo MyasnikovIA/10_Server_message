@@ -1,10 +1,16 @@
 {
   "ollamaSystemPrompt": "Ты \u2014 полезный ассистент. Отвечай на вопросы пользователя по существу, кратко и по делу. Если пользователь просит написать код \u2014 напиши код.",
-  "ollamaRephraseModel": "qwen3.5:4b",
-  "ollamaUrl": "http://192.168.131.221:11434",
-  "ollamaModel": "qwen3-coder:30b",
+  "govorilkaPitch": 50,
+  "govorilkaVoice": "irina",
   "ollamaRephraseUrl": "http://192.168.131.221:11434",
   "ollamaRephraseSameModel": false,
   "ollamaRephraseSameUrl": false,
-  "ollamaKeepAlive": true
+  "ollamaRephraseModel": "qwen3.5:4b",
+  "ollamaUrl": "http://192.168.131.221:11434",
+  "ollamaModel": "qwen3-coder:30b",
+  "govorilkaVolume": 100,
+  "govorilkaExePath": "",
+  "ollamaKeepAlive": true,
+  "govorilkaSpeed": 90,
+  "govorilkaAutoRead": true
 }
