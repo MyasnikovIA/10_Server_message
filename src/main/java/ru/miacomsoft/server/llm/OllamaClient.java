@@ -19,6 +19,10 @@ import java.util.List;
 /**
  * Потоковый клиент Ollama /api/chat (stream=true) + утилиты
  * /api/tags (список моделей) и /api/generate (ping / load).
+ *
+ * Поддерживает:
+ *   • chatStream(...)              — одиночный запрос без истории (перефразирование);
+ *   • chatStreamWithHistory(...)   — чат с историей сообщений (диалог).
  */
 public final class OllamaClient {
 
@@ -26,6 +30,17 @@ public final class OllamaClient {
         void onToken(String token);
         void onDone(String fullText);
         void onError(Throwable error);
+    }
+
+    /** Сообщение чата для передачи истории в /api/chat. */
+    public static final class ChatMessage {
+        public final String role;    // "user" | "assistant" | "system"
+        public final String content;
+
+        public ChatMessage(String role, String content) {
+            this.role = role == null ? "user" : role;
+            this.content = content == null ? "" : content;
+        }
     }
 
     private volatile boolean cancelled = false;
@@ -101,12 +116,6 @@ public final class OllamaClient {
     //  Ping: загрузка модели в память + удержание (keep_alive=-1)
     // ============================================================
 
-    /**
-     * POST /api/generate с пустым промптом и keep_alive=-1.
-     * Загружает модель в память и удерживает её там (пока Ollama не остановят).
-     * Используется для "keep alive" флага: при включении — загрузить сразу,
-     * затем периодически повторять.
-     */
     public void ping(String baseUrl, String model, Callbacks cb) {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
             cb.onError(new IllegalArgumentException("Ollama URL не задан"));
@@ -154,11 +163,21 @@ public final class OllamaClient {
     }
 
     // ============================================================
-    //  Чат-стрим
+    //  Чат-стрим (без истории — для перефразирования)
     // ============================================================
 
     public void chatStream(String baseUrl, String model, String systemPrompt,
                            String userPrompt, Callbacks cb) {
+        chatStreamWithHistory(baseUrl, model, systemPrompt, null, userPrompt, cb);
+    }
+
+    // ============================================================
+    //  Чат-стрим с историей (для диалога)
+    // ============================================================
+
+    public void chatStreamWithHistory(String baseUrl, String model, String systemPrompt,
+                                      List<ChatMessage> history,
+                                      String userPrompt, Callbacks cb) {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
             cb.onError(new IllegalArgumentException("Ollama URL не задан"));
             return;
@@ -174,14 +193,17 @@ public final class OllamaClient {
 
         cancelled = false;
 
-        worker = new Thread(() -> runChat(baseUrl, model, systemPrompt, userPrompt, cb),
-                "ollama-chat-worker");
+        final List<ChatMessage> histCopy = history == null
+                ? null : new ArrayList<>(history);
+
+        worker = new Thread(() -> runChat(baseUrl, model, systemPrompt,
+                histCopy, userPrompt, cb), "ollama-chat-worker");
         worker.setDaemon(true);
         worker.start();
     }
 
     private void runChat(String baseUrl, String model, String systemPrompt,
-                         String userPrompt, Callbacks cb) {
+                         List<ChatMessage> history, String userPrompt, Callbacks cb) {
         StringBuilder full = new StringBuilder();
         InputStream is = null;
         BufferedReader reader = null;
@@ -201,6 +223,14 @@ public final class OllamaClient {
                 messages.put(new JSONObject()
                         .put("role", "system")
                         .put("content", systemPrompt));
+            }
+            if (history != null) {
+                for (ChatMessage m : history) {
+                    if (m == null) continue;
+                    messages.put(new JSONObject()
+                            .put("role", m.role)
+                            .put("content", m.content));
+                }
             }
             messages.put(new JSONObject()
                     .put("role", "user")

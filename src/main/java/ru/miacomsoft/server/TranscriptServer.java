@@ -30,17 +30,33 @@ public class TranscriptServer {
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final Path LLM_CONFIG_PATH = Paths.get("llm_config.json");
 
+    // Старый дефолт (корректор ASR) — для миграции уже сохранённых llm_config.json
+    private static final String OLD_DEFAULT_SYSTEM_PROMPT =
+            "Ты — корректор текста, полученного после распознавания речи (ASR). "
+                    + "Исправь ошибки распознавания, пунктуацию и регистр. "
+                    + "Не меняй смысл, не добавляй ничего от себя. Верни только итоговый текст.";
+
+    // Новый дефолт (ассистент) — для чата
+    private static final String NEW_DEFAULT_SYSTEM_PROMPT =
+            "Ты — полезный ассистент. Отвечай на вопросы пользователя по существу, "
+                    + "кратко и по делу. Если пользователь просит написать код — напиши код.";
+
     private HttpServer server;
     private Map<String, ClientSession> clients;
     private ServerGUI gui;
 
-    // ---- Настройки Ollama ----
+    // ---- Настройки Ollama: чат (ответы) ----
     private volatile String ollamaUrl = "http://localhost:11434";
     private volatile String ollamaModel = "qwen2.5:3b";
-    private volatile String ollamaSystemPrompt =
-            "Ты — корректор текста, полученного после распознавания речи (ASR). "
-                    + "Исправь ошибки распознавания, пунктуацию и регистр. "
-                    + "Не меняй смысл, не добавляй ничего от себя. Верни только итоговый текст.";
+
+    // ---- Настройки Ollama: перефразирование/объединение ----
+    private volatile String ollamaRephraseUrl = "";
+    private volatile String ollamaRephraseModel = "";
+    private volatile boolean ollamaRephraseSameUrl = true;
+    private volatile boolean ollamaRephraseSameModel = true;
+
+    // ---- Системный промпт (ассистент) и keep-alive ----
+    private volatile String ollamaSystemPrompt = NEW_DEFAULT_SYSTEM_PROMPT;
     private volatile boolean ollamaKeepAlive = false;
 
     // ---- Слушатели новых финальных записей ----
@@ -75,16 +91,58 @@ public class TranscriptServer {
 
     public String getOllamaUrl() { return ollamaUrl; }
     public String getOllamaModel() { return ollamaModel; }
+
+    public String getRawOllamaRephraseUrl() { return ollamaRephraseUrl; }
+    public String getRawOllamaRephraseModel() { return ollamaRephraseModel; }
+
+    public boolean isOllamaRephraseSameUrl() { return ollamaRephraseSameUrl; }
+    public boolean isOllamaRephraseSameModel() { return ollamaRephraseSameModel; }
+
+    public String getOllamaRephraseUrl() {
+        if (ollamaRephraseSameUrl) return ollamaUrl;
+        String u = ollamaRephraseUrl;
+        if (u == null || u.trim().isEmpty()) return ollamaUrl;
+        return u.trim();
+    }
+
+    public String getOllamaRephraseModel() {
+        if (ollamaRephraseSameModel) return ollamaModel;
+        String m = ollamaRephraseModel;
+        if (m == null || m.trim().isEmpty()) return ollamaModel;
+        return m.trim();
+    }
+
     public String getOllamaSystemPrompt() { return ollamaSystemPrompt; }
     public boolean isOllamaKeepAlive() { return ollamaKeepAlive; }
 
+    // ---- Старые перегрузки (совместимость) ----
+
     public void setOllamaConfig(String url, String model, String systemPrompt) {
-        setOllamaConfig(url, model, systemPrompt, this.ollamaKeepAlive);
+        setOllamaConfig(url, model,
+                this.ollamaRephraseUrl, this.ollamaRephraseSameUrl,
+                this.ollamaRephraseModel, this.ollamaRephraseSameModel,
+                systemPrompt, this.ollamaKeepAlive);
     }
 
     public void setOllamaConfig(String url, String model, String systemPrompt, boolean keepAlive) {
+        setOllamaConfig(url, model,
+                this.ollamaRephraseUrl, this.ollamaRephraseSameUrl,
+                this.ollamaRephraseModel, this.ollamaRephraseSameModel,
+                systemPrompt, keepAlive);
+    }
+
+    // ---- Полная перегрузка ----
+
+    public void setOllamaConfig(String url, String model,
+                                String rephraseUrl, boolean rephraseSameUrl,
+                                String rephraseModel, boolean rephraseSameModel,
+                                String systemPrompt, boolean keepAlive) {
         if (url != null && !url.trim().isEmpty()) this.ollamaUrl = url.trim();
         if (model != null && !model.trim().isEmpty()) this.ollamaModel = model.trim();
+        if (rephraseUrl != null) this.ollamaRephraseUrl = rephraseUrl.trim();
+        this.ollamaRephraseSameUrl = rephraseSameUrl;
+        if (rephraseModel != null) this.ollamaRephraseModel = rephraseModel.trim();
+        this.ollamaRephraseSameModel = rephraseSameModel;
         if (systemPrompt != null) this.ollamaSystemPrompt = systemPrompt;
         this.ollamaKeepAlive = keepAlive;
         saveLlmConfig();
@@ -97,8 +155,25 @@ public class TranscriptServer {
             JSONObject obj = new JSONObject(raw);
             ollamaUrl = obj.optString("ollamaUrl", ollamaUrl);
             ollamaModel = obj.optString("ollamaModel", ollamaModel);
-            ollamaSystemPrompt = obj.optString("ollamaSystemPrompt", ollamaSystemPrompt);
+            ollamaRephraseUrl = obj.optString("ollamaRephraseUrl", ollamaRephraseUrl);
+            ollamaRephraseSameUrl = obj.optBoolean("ollamaRephraseSameUrl", ollamaRephraseSameUrl);
+            ollamaRephraseModel = obj.optString("ollamaRephraseModel", ollamaRephraseModel);
+            ollamaRephraseSameModel = obj.optBoolean("ollamaRephraseSameModel", ollamaRephraseSameModel);
+
+            String loadedPrompt = obj.optString("ollamaSystemPrompt", ollamaSystemPrompt);
+            boolean migrated = false;
+            if (OLD_DEFAULT_SYSTEM_PROMPT.equals(loadedPrompt)) {
+                loadedPrompt = NEW_DEFAULT_SYSTEM_PROMPT;
+                migrated = true;
+            }
+            ollamaSystemPrompt = loadedPrompt;
+
             ollamaKeepAlive = obj.optBoolean("ollamaKeepAlive", ollamaKeepAlive);
+
+            if (migrated) {
+                saveLlmConfig();
+                System.out.println("llm_config.json: системный промпт мигрирован на ассистентский");
+            }
         } catch (Exception e) {
             System.err.println("Ошибка загрузки llm_config.json: " + e.getMessage());
         }
@@ -109,6 +184,10 @@ public class TranscriptServer {
             JSONObject obj = new JSONObject();
             obj.put("ollamaUrl", ollamaUrl);
             obj.put("ollamaModel", ollamaModel);
+            obj.put("ollamaRephraseUrl", ollamaRephraseUrl);
+            obj.put("ollamaRephraseSameUrl", ollamaRephraseSameUrl);
+            obj.put("ollamaRephraseModel", ollamaRephraseModel);
+            obj.put("ollamaRephraseSameModel", ollamaRephraseSameModel);
             obj.put("ollamaSystemPrompt", ollamaSystemPrompt);
             obj.put("ollamaKeepAlive", ollamaKeepAlive);
             Files.writeString(LLM_CONFIG_PATH, obj.toString(2), StandardCharsets.UTF_8);
@@ -157,18 +236,11 @@ public class TranscriptServer {
         gui.refreshAllPanels();
     }
 
-    /**
-     * Уведомить GUI, что текст записи изменился (перефразирование/объединение).
-     * ClientPanel перечитает session и перерисует текст.
-     */
     public void notifyEntryChanged(String clientName) {
         if (clientName == null) return;
         if (gui != null) gui.updateClientPanel(clientName);
     }
 
-    /**
-     * Удалить одну запись из сессии клиента (кнопка ✕ в LlmPanel и «Удалить все»).
-     */
     public void removeEntry(String clientName, TranscriptEntry entry) {
         if (clientName == null || entry == null) return;
         ClientSession session = clients.get(clientName);
@@ -180,9 +252,6 @@ public class TranscriptServer {
         }
     }
 
-    /**
-     * Все финальные записи всех клиентов в хронологическом порядке.
-     */
     public List<ChronologicalEntry> getAllClientsEntriesChronological() {
         List<ChronologicalEntry> result = new ArrayList<>();
         for (Map.Entry<String, ClientSession> e : clients.entrySet()) {

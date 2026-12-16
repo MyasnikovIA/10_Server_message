@@ -1,6 +1,10 @@
 {
-  "ollamaSystemPrompt": "Ты \u2014 корректор текста, полученного после распознавания речи (ASR). Исправь ошибки распознавания, пунктуацию и регистр. Не меняй смысл, не добавляй ничего от себя. Верни только итоговый текст.",
-  "ollamaUrl": "http://localhost:11434",
-  "ollamaModel": "deepseek-r1:7b",
+  "ollamaSystemPrompt": "Ты \u2014 полезный ассистент. Отвечай на вопросы пользователя по существу, кратко и по делу. Если пользователь просит написать код \u2014 напиши код.",
+  "ollamaRephraseModel": "qwen3.5:4b",
+  "ollamaUrl": "http://192.168.131.221:11434",
+  "ollamaModel": "qwen3-coder:30b",
+  "ollamaRephraseUrl": "http://192.168.131.221:11434",
+  "ollamaRephraseSameModel": false,
+  "ollamaRephraseSameUrl": false,
   "ollamaKeepAlive": true
 }
