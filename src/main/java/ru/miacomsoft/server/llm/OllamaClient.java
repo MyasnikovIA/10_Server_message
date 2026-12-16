@@ -21,8 +21,9 @@ import java.util.List;
  * /api/tags (список моделей) и /api/generate (ping / load).
  *
  * Поддерживает:
- *   • chatStream(...)              — одиночный запрос без истории (перефразирование);
- *   • chatStreamWithHistory(...)   — чат с историей сообщений (диалог).
+ *   • chatStream(...)                    — одиночный запрос без истории;
+ *   • chatStreamWithHistory(...)         — чат с историей сообщений;
+ *   • ChatMessage с полем images         — base64-изображения (для vision-моделей).
  */
 public final class OllamaClient {
 
@@ -34,12 +35,19 @@ public final class OllamaClient {
 
     /** Сообщение чата для передачи истории в /api/chat. */
     public static final class ChatMessage {
-        public final String role;    // "user" | "assistant" | "system"
+        public final String role;          // "user" | "assistant" | "system"
         public final String content;
+        public final List<String> images;  // base64-изображения (может быть null)
 
         public ChatMessage(String role, String content) {
+            this(role, content, null);
+        }
+
+        public ChatMessage(String role, String content, List<String> images) {
             this.role = role == null ? "user" : role;
             this.content = content == null ? "" : content;
+            this.images = (images == null || images.isEmpty())
+                    ? null : new ArrayList<>(images);
         }
     }
 
@@ -168,7 +176,7 @@ public final class OllamaClient {
 
     public void chatStream(String baseUrl, String model, String systemPrompt,
                            String userPrompt, Callbacks cb) {
-        chatStreamWithHistory(baseUrl, model, systemPrompt, null, userPrompt, cb);
+        chatStreamWithHistory(baseUrl, model, systemPrompt, null, userPrompt, null, cb);
     }
 
     // ============================================================
@@ -178,6 +186,14 @@ public final class OllamaClient {
     public void chatStreamWithHistory(String baseUrl, String model, String systemPrompt,
                                       List<ChatMessage> history,
                                       String userPrompt, Callbacks cb) {
+        chatStreamWithHistory(baseUrl, model, systemPrompt, history, userPrompt, null, cb);
+    }
+
+    public void chatStreamWithHistory(String baseUrl, String model, String systemPrompt,
+                                      List<ChatMessage> history,
+                                      String userPrompt,
+                                      List<String> userImages,
+                                      Callbacks cb) {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
             cb.onError(new IllegalArgumentException("Ollama URL не задан"));
             return;
@@ -186,7 +202,8 @@ public final class OllamaClient {
             cb.onError(new IllegalArgumentException("Ollama модель не задана"));
             return;
         }
-        if (userPrompt == null || userPrompt.trim().isEmpty()) {
+        if ((userPrompt == null || userPrompt.trim().isEmpty())
+                && (userImages == null || userImages.isEmpty())) {
             cb.onError(new IllegalArgumentException("Пустой пользовательский промпт"));
             return;
         }
@@ -195,15 +212,18 @@ public final class OllamaClient {
 
         final List<ChatMessage> histCopy = history == null
                 ? null : new ArrayList<>(history);
+        final List<String> imagesCopy = userImages == null
+                ? null : new ArrayList<>(userImages);
 
         worker = new Thread(() -> runChat(baseUrl, model, systemPrompt,
-                histCopy, userPrompt, cb), "ollama-chat-worker");
+                histCopy, userPrompt, imagesCopy, cb), "ollama-chat-worker");
         worker.setDaemon(true);
         worker.start();
     }
 
     private void runChat(String baseUrl, String model, String systemPrompt,
-                         List<ChatMessage> history, String userPrompt, Callbacks cb) {
+                         List<ChatMessage> history, String userPrompt,
+                         List<String> userImages, Callbacks cb) {
         StringBuilder full = new StringBuilder();
         InputStream is = null;
         BufferedReader reader = null;
@@ -227,14 +247,24 @@ public final class OllamaClient {
             if (history != null) {
                 for (ChatMessage m : history) {
                     if (m == null) continue;
-                    messages.put(new JSONObject()
-                            .put("role", m.role)
-                            .put("content", m.content));
+                    JSONObject mo = new JSONObject();
+                    mo.put("role", m.role);
+                    mo.put("content", m.content);
+                    if (m.images != null && !m.images.isEmpty()) {
+                        mo.put("images", new JSONArray(m.images));
+                    }
+                    messages.put(mo);
                 }
             }
-            messages.put(new JSONObject()
-                    .put("role", "user")
-                    .put("content", userPrompt));
+
+            JSONObject userMsg = new JSONObject();
+            userMsg.put("role", "user");
+            userMsg.put("content", userPrompt == null ? "" : userPrompt);
+            if (userImages != null && !userImages.isEmpty()) {
+                userMsg.put("images", new JSONArray(userImages));
+            }
+            messages.put(userMsg);
+
             body.put("messages", messages);
 
             HttpRequest request = HttpRequest.newBuilder()

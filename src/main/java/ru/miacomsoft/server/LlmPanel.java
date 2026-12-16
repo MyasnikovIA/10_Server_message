@@ -10,13 +10,20 @@ import ru.miacomsoft.server.model.TranscriptEntry;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.TitledBorder;
+import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -24,32 +31,16 @@ import java.util.regex.Pattern;
 /**
  * Вкладка «🤖 LLM» в ServerGUI.
  *
- * Слева (WEST): панель источников (клиентов) с чекбоксами.
+ * Стартовые пропорции:
+ *   • правая панель «Ответ LLM (чат)» — 2/3 ширины;
+ *   • оставшаяся 1/3 делится на 3 части:
+ *       - «Источники (клиенты)» — 1/3 от оставшейся (1/9 экрана);
+ *       - средняя панель — 2/3 от оставшейся (2/9 экрана).
  *
- * Центральная часть — JSplitPane:
- *   Левая панель:
- *     • «Основной промпт (для чата)»;
- *     • кнопки-пресеты;
- *     • список финальных сообщений (хронологически);
- *     • клик по тексту / чекбоксу — toggle выбора (порядок выбора запоминается);
- *     • на каждой строке: 📋 (копировать выбранные в порядке выбора),
- *       🔁 (перефразировать только это), 🔀 (объединить выбранные в порядке
- *       выбора и перефразировать), ✕ (удалить);
- *     • кнопки: «Все неотправленные», «Снять выбор», «Очистить историю чата»,
- *       «▶ Отправить в LLM», «■ Стоп», «🗑 Удалить выбранные».
- *
- *   Правая панель — ЧАТ:
- *     • шапка: ⚙ Настройки Ollama, 🗑 Очистить чат, 📋 Копировать ответ,
- *       📋 Копировать код;
- *     • область сообщений (карточки USER/ASSISTANT, потоковое обновление);
- *     • снизу: поле ввода + Send (Enter — отправить, Shift+Enter — перенос).
- *
- * ВАЖНО:
- *   • «▶ Отправить в LLM» и ручной ввод — это ДИАЛОГ С ИСТОРИЕЙ (chatHistory).
- *     Системный промпт = ollamaSystemPrompt + поле «Основной промпт».
- *   • Перефразирование (🔁 / 🔀) — автономный одиночный запрос БЕЗ истории,
- *     системный промпт «исправь ошибки распознавания, не меняй смысл, верни
- *     только текст». В чат ничего не пишется.
+ * Прокрутка во время стриминга:
+ *   • если пользователь внизу — скролл идёт за ответом;
+ *   • если пользователь прокрутил вверх — позиция сохраняется,
+ *     текст добавляется в фоне без «прыжков» вниз.
  */
 public final class LlmPanel extends JPanel {
 
@@ -57,20 +48,26 @@ public final class LlmPanel extends JPanel {
             "исправь ошибки распознавания, не меняй смысл, верни только текст";
     private static final int KEEPALIVE_INTERVAL_MS = 3 * 60 * 1000;
     private static final String FRAGMENT_END_MARKER = "\n\n[конец фрагмента]\n\n";
+    private static final int BOTTOM_THRESHOLD_PX = 40;
 
     private final TranscriptServer server;
+
+    // ---- Сплиты ----
+    private JSplitPane outerSplit;   // источники | innerSplit
+    private JSplitPane innerSplit;   // средняя панель | чат LLM
+    private boolean initialDividerApplied = false;
 
     // ---- Панель источников (слева) ----
     private LlmDeviceFilterPanel deviceFilterPanel;
 
-    // ---- Левая панель ----
+    // ---- Средняя панель ----
     private JTextArea promptArea;
     private JPanel presetsPanel;
     private JPanel entriesPanel;
     private JScrollPane entriesScroll;
     private JButton selectAllUnsentBtn;
     private JButton clearSelectionBtn;
-    private JButton clearHistoryBtn;
+    private JButton clearRecognizedBtn;
     private JButton deleteSelectedBtn;
     private JButton sendBtn;
     private JButton stopBtn;
@@ -83,17 +80,23 @@ public final class LlmPanel extends JPanel {
     private JScrollPane chatScrollPane;
     private JTextArea chatInputArea;
     private JButton chatSendBtn;
+    private JButton chatStopBtn;
+    private JButton chatAttachBtn;
+    private JPanel chatAttachmentsPanel;
     private JButton ollamaSettingsBtn;
     private JButton clearChatBtn;
     private JButton copyLastBtn;
     private JButton copyLastCodeBtn;
     private JLabel responseStatusLabel;
 
+    private final List<ChatAttachment> chatPendingAttachments = new ArrayList<>();
+
     // ---- Ollama чат ----
     private OllamaClient chatClient;
     private final List<OllamaClient.ChatMessage> chatHistory = new ArrayList<>();
     private volatile long chatRequestId = 0;
     private volatile boolean chatStreaming = false;
+    private volatile boolean chatStoppedByUser = false;
     private LlmChatMessagePanel activeAssistantPanel;
     private final StringBuilder activeResponseBuffer = new StringBuilder();
     private volatile boolean chatDirty = false;
@@ -147,14 +150,60 @@ public final class LlmPanel extends JPanel {
                 SwingUtilities.invokeLater(this::refreshEntriesFromServer);
             }
         });
-        add(deviceFilterPanel, BorderLayout.WEST);
 
-        JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
+        innerSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
                 buildLeftPanel(), buildRightChatPanel());
-        split.setDividerLocation(640);
-        split.setResizeWeight(0.55);
+        innerSplit.setContinuousLayout(true);
+        innerSplit.setResizeWeight(0.25); // 1/4 от 8/9 = 2/9 экрана — средняя панель
+        innerSplit.setDividerSize(5);
 
-        add(split, BorderLayout.CENTER);
+        outerSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
+                deviceFilterPanel, innerSplit);
+        outerSplit.setContinuousLayout(true);
+        outerSplit.setResizeWeight(1.0 / 9.0); // 1/9 экрана — источники
+        outerSplit.setDividerSize(5);
+
+        add(outerSplit, BorderLayout.CENTER);
+
+        // Применяем стартовые пропорции один раз, когда у панели появится
+        // реальная ширина (после добавления вкладки в JTabbedPane и layout).
+        addComponentListener(new ComponentAdapter() {
+            @Override
+            public void componentResized(ComponentEvent e) {
+                applyInitialDividersIfNeeded();
+            }
+
+            @Override
+            public void componentShown(ComponentEvent e) {
+                applyInitialDividersIfNeeded();
+            }
+        });
+        SwingUtilities.invokeLater(this::applyInitialDividersIfNeeded);
+    }
+
+    /**
+     * Стартовые пропорции:
+     *   источники = 1/9 ширины,
+     *   средняя   = 2/9 ширины,
+     *   чат LLM   = 6/9 = 2/3 ширины.
+     */
+    private void applyInitialDividersIfNeeded() {
+        if (initialDividerApplied) return;
+        int w = getWidth();
+        if (w <= 100) return;
+
+        initialDividerApplied = true;
+
+        int sourcesWidth = Math.max(60, (int) Math.round(w / 9.0));
+        int middleWidth  = Math.max(120, (int) Math.round(w * 2.0 / 9.0));
+
+        outerSplit.setDividerLocation(sourcesWidth);
+        innerSplit.setDividerLocation(middleWidth);
+
+        SwingUtilities.invokeLater(() -> {
+            outerSplit.revalidate();
+            innerSplit.revalidate();
+        });
     }
 
     private JPanel buildLeftPanel() {
@@ -164,17 +213,18 @@ public final class LlmPanel extends JPanel {
 
         JPanel promptBox = new JPanel(new BorderLayout(3, 3));
         promptBox.setBorder(new TitledBorder("Основной промпт (для чата)"));
-        promptArea = new JTextArea(4, 40);
+        promptArea = new JTextArea(4, 20);
         promptArea.setLineWrap(true);
         promptArea.setWrapStyleWord(true);
         promptArea.setFont(new Font("SansSerif", Font.PLAIN, 13));
         promptBox.add(new JScrollPane(promptArea), BorderLayout.CENTER);
         top.add(promptBox, BorderLayout.CENTER);
 
-        presetsPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 3));
+        presetsPanel = new ScrollablePanel(new WrapLayout(FlowLayout.LEFT, 5, 3));
+        presetsPanel.setOpaque(false);
         JScrollPane presetsScroll = new JScrollPane(presetsPanel,
-                JScrollPane.VERTICAL_SCROLLBAR_NEVER,
-                JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+                JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         presetsScroll.setBorder(new TitledBorder(
                 "Кнопки-пресеты (левый клик — вставить, правый — меню)"));
         presetsScroll.setPreferredSize(new Dimension(0, 70));
@@ -182,7 +232,7 @@ public final class LlmPanel extends JPanel {
 
         left.add(top, BorderLayout.NORTH);
 
-        entriesPanel = new JPanel();
+        entriesPanel = new ScrollablePanel();
         entriesPanel.setLayout(new BoxLayout(entriesPanel, BoxLayout.Y_AXIS));
         entriesPanel.setBackground(Color.WHITE);
 
@@ -190,12 +240,13 @@ public final class LlmPanel extends JPanel {
         entriesScroll.setBorder(new TitledBorder(
                 "Распознанные сообщения (хронологически) — клик по сообщению = выбрать"));
         entriesScroll.getVerticalScrollBar().setUnitIncrement(16);
+        entriesScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         left.add(entriesScroll, BorderLayout.CENTER);
 
         installMergeContextMenu(entriesPanel);
         installMergeContextMenu(entriesScroll.getViewport());
 
-        JPanel btnPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        JPanel btnPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 4));
 
         selectAllUnsentBtn = new JButton("☑ Все неотправленные");
         selectAllUnsentBtn.addActionListener(e -> selectAllUnsent());
@@ -205,13 +256,13 @@ public final class LlmPanel extends JPanel {
         clearSelectionBtn.addActionListener(e -> clearSelection());
         btnPanel.add(clearSelectionBtn);
 
-        clearHistoryBtn = new JButton("🗑 Очистить историю чата");
-        clearHistoryBtn.setBackground(new Color(197, 32, 32));
-        clearHistoryBtn.setForeground(Color.WHITE);
-        clearHistoryBtn.setToolTipText(
-                "Удалить все распознанные сообщения и очистить чат LLM");
-        clearHistoryBtn.addActionListener(e -> clearChatHistory());
-        btnPanel.add(clearHistoryBtn);
+        clearRecognizedBtn = new JButton("🗑 Очистить распознанные");
+        clearRecognizedBtn.setBackground(new Color(197, 32, 32));
+        clearRecognizedBtn.setForeground(Color.WHITE);
+        clearRecognizedBtn.setToolTipText(
+                "Удалить все распознанные сообщения (чат LLM не трогается)");
+        clearRecognizedBtn.addActionListener(e -> clearRecognizedMessages());
+        btnPanel.add(clearRecognizedBtn);
 
         sendBtn = new JButton("▶ Отправить в LLM");
         sendBtn.setBackground(new Color(46, 125, 50));
@@ -242,15 +293,16 @@ public final class LlmPanel extends JPanel {
         JPanel right = new JPanel(new BorderLayout(5, 5));
         right.setBorder(new TitledBorder("Ответ LLM (чат)"));
 
-        // ---- Шапка ----
-        JPanel header = new JPanel(new FlowLayout(FlowLayout.RIGHT, 5, 0));
+        JPanel header = new JPanel(new WrapLayout(FlowLayout.RIGHT, 5, 0));
 
         ollamaSettingsBtn = new JButton("⚙ Настройки Ollama");
         ollamaSettingsBtn.addActionListener(e -> openOllamaSettings());
         header.add(ollamaSettingsBtn);
 
-        clearChatBtn = new JButton("🗑 Очистить чат");
-        clearChatBtn.setToolTipText("Очистить сообщения чата и историю диалога LLM");
+        clearChatBtn = new JButton("🗑 Очистить историю чата");
+        clearChatBtn.setToolTipText(
+                "Очистить сообщения чата и историю диалога LLM "
+                        + "(распознанные сообщения не трогаются)");
         clearChatBtn.addActionListener(e -> clearChatOnly());
         header.add(clearChatBtn);
 
@@ -266,24 +318,28 @@ public final class LlmPanel extends JPanel {
 
         right.add(header, BorderLayout.NORTH);
 
-        // ---- Область сообщений чата ----
-        chatMessagesPanel = new JPanel();
+        chatMessagesPanel = new ScrollablePanel();
         chatMessagesPanel.setLayout(new BoxLayout(chatMessagesPanel, BoxLayout.Y_AXIS));
         chatMessagesPanel.setBackground(new Color(250, 250, 250));
 
         chatScrollPane = new JScrollPane(chatMessagesPanel);
         chatScrollPane.setBorder(BorderFactory.createEmptyBorder());
         chatScrollPane.getVerticalScrollBar().setUnitIncrement(16);
+        chatScrollPane.getVerticalScrollBar().setBlockIncrement(64);
         chatScrollPane.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         right.add(chatScrollPane, BorderLayout.CENTER);
 
-        // ---- Низ: статус + поле ввода ----
+        // ---- Низ: статус + чипы вложений + поле ввода + Send/Stop + 📎 ----
         JPanel south = new JPanel(new BorderLayout(5, 5));
 
         responseStatusLabel = new JLabel("Готово к приёму ответа");
         responseStatusLabel.setForeground(Color.GRAY);
         responseStatusLabel.setBorder(new EmptyBorder(2, 4, 2, 4));
         south.add(responseStatusLabel, BorderLayout.NORTH);
+
+        chatAttachmentsPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 4, 2));
+        chatAttachmentsPanel.setOpaque(false);
+        chatAttachmentsPanel.setVisible(false);
 
         chatInputArea = new JTextArea(3, 20);
         chatInputArea.setLineWrap(true);
@@ -305,18 +361,43 @@ public final class LlmPanel extends JPanel {
         JScrollPane inputScroll = new JScrollPane(chatInputArea);
         inputScroll.setBorder(null);
 
+        chatAttachBtn = new JButton("📎");
+        chatAttachBtn.setFont(new Font("SansSerif", Font.PLAIN, 18));
+        chatAttachBtn.setFocusPainted(false);
+        chatAttachBtn.setContentAreaFilled(false);
+        chatAttachBtn.setBorder(new EmptyBorder(2, 4, 2, 4));
+        chatAttachBtn.setToolTipText("Прикрепить файл (изображение или текст)");
+        chatAttachBtn.addActionListener(e -> chooseChatFiles());
+
         chatSendBtn = new JButton("Send");
-        chatSendBtn.setFont(new Font("SansSerif", Font.BOLD, 14));
+        chatSendBtn.setFont(new Font("SansSerif", Font.BOLD, 13));
         chatSendBtn.setForeground(Color.WHITE);
         chatSendBtn.setBackground(new Color(57, 100, 254));
         chatSendBtn.setFocusPainted(false);
         chatSendBtn.addActionListener(e -> sendManualChat());
 
-        JPanel inputPanel = new JPanel(new BorderLayout(5, 0));
-        inputPanel.add(inputScroll, BorderLayout.CENTER);
-        inputPanel.add(chatSendBtn, BorderLayout.EAST);
+        chatStopBtn = new JButton("■ Стоп");
+        chatStopBtn.setFont(new Font("SansSerif", Font.BOLD, 12));
+        chatStopBtn.setForeground(Color.WHITE);
+        chatStopBtn.setBackground(new Color(197, 32, 32));
+        chatStopBtn.setFocusPainted(false);
+        chatStopBtn.setEnabled(false);
+        chatStopBtn.addActionListener(e -> stopChatLlm());
 
-        south.add(inputPanel, BorderLayout.CENTER);
+        JPanel rightBtns = new JPanel(new GridLayout(2, 1, 0, 4));
+        rightBtns.add(chatSendBtn);
+        rightBtns.add(chatStopBtn);
+
+        JPanel inputPanel = new JPanel(new BorderLayout(5, 0));
+        inputPanel.add(chatAttachBtn, BorderLayout.WEST);
+        inputPanel.add(inputScroll, BorderLayout.CENTER);
+        inputPanel.add(rightBtns, BorderLayout.EAST);
+
+        JPanel inputWrapper = new JPanel(new BorderLayout(0, 4));
+        inputWrapper.add(chatAttachmentsPanel, BorderLayout.NORTH);
+        inputWrapper.add(inputPanel, BorderLayout.CENTER);
+
+        south.add(inputWrapper, BorderLayout.CENTER);
 
         right.add(south, BorderLayout.SOUTH);
 
@@ -386,7 +467,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Список сообщений (левая панель)
+    //  Список распознанных сообщений (средняя панель)
     // ============================================================
 
     private void refreshEntriesFromServer() {
@@ -483,10 +564,7 @@ public final class LlmPanel extends JPanel {
         selectionOrder.clear();
     }
 
-    /** Очистить всю историю чата: и распознанные сообщения, и чат LLM. */
-    private void clearChatHistory() {
-        clearChatOnly();
-
+    private void clearRecognizedMessages() {
         List<EntryRow> copy = new ArrayList<>(entryRows);
         for (EntryRow r : copy) {
             server.removeEntry(r.clientName, r.entry);
@@ -497,13 +575,13 @@ public final class LlmPanel extends JPanel {
         entriesPanel.revalidate();
         entriesPanel.repaint();
 
-        responseStatusLabel.setText("🗑 История чата очищена");
+        responseStatusLabel.setText("🗑 Распознанные сообщения очищены");
         responseStatusLabel.setForeground(new Color(180, 0, 0));
     }
 
-    /** Очистить только сообщения чата LLM и историю диалога. */
     private void clearChatOnly() {
         chatRequestId++;
+        chatStoppedByUser = false;
         if (chatClient != null) {
             chatClient.cancel();
             chatClient = null;
@@ -518,8 +596,8 @@ public final class LlmPanel extends JPanel {
         chatMessagesPanel.repaint();
         setChatRunning(false);
 
-        responseStatusLabel.setText("Чат очищен");
-        responseStatusLabel.setForeground(Color.GRAY);
+        responseStatusLabel.setText("🗑 История чата LLM очищена");
+        responseStatusLabel.setForeground(new Color(180, 0, 0));
     }
 
     // ============================================================
@@ -543,7 +621,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Копирование выбранных в порядке выбора (📋 на карточке)
+    //  Копирование выбранных в порядке выбора
     // ============================================================
 
     private void copySelectedInOrder(EntryRow fallbackRow) {
@@ -643,9 +721,7 @@ public final class LlmPanel extends JPanel {
                 REPHRASE_SYSTEM_PROMPT,
                 text,
                 new OllamaClient.Callbacks() {
-                    @Override public void onToken(String token) {
-                        // Ничего не пишем в чат
-                    }
+                    @Override public void onToken(String token) {}
                     @Override public void onDone(String fullText) {
                         SwingUtilities.invokeLater(() -> {
                             for (EntryRow r : rowsToUnmark) {
@@ -677,6 +753,99 @@ public final class LlmPanel extends JPanel {
                         });
                     }
                 });
+    }
+
+    // ============================================================
+    //  Вложения в чат
+    // ============================================================
+
+    private static final class ChatAttachment {
+        final File file;
+        final boolean isImage;
+        String base64;
+        String textContent;
+        String error;
+
+        ChatAttachment(File file, boolean isImage) {
+            this.file = file;
+            this.isImage = isImage;
+        }
+    }
+
+    private void chooseChatFiles() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setMultiSelectionEnabled(true);
+        chooser.setDialogTitle("Прикрепить файлы");
+        chooser.setFileFilter(new FileNameExtensionFilter(
+                "Изображения и текст",
+                "jpg", "jpeg", "png", "gif", "webp", "bmp",
+                "txt", "md", "json", "csv", "xml", "log",
+                "java", "py", "js", "ts", "html", "css", "sql", "yml", "yaml"));
+
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return;
+
+        for (File f : chooser.getSelectedFiles()) {
+            String name = f.getName().toLowerCase();
+            boolean isImage = name.endsWith(".jpg") || name.endsWith(".jpeg")
+                    || name.endsWith(".png") || name.endsWith(".gif")
+                    || name.endsWith(".webp") || name.endsWith(".bmp");
+
+            ChatAttachment att = new ChatAttachment(f, isImage);
+            try {
+                if (isImage) {
+                    byte[] bytes = Files.readAllBytes(f.toPath());
+                    att.base64 = Base64.getEncoder().encodeToString(bytes);
+                } else {
+                    att.textContent = Files.readString(f.toPath(), StandardCharsets.UTF_8);
+                }
+            } catch (Exception ex) {
+                att.error = ex.getMessage();
+            }
+            chatPendingAttachments.add(att);
+        }
+
+        updateChatAttachmentsUI();
+    }
+
+    private void updateChatAttachmentsUI() {
+        chatAttachmentsPanel.removeAll();
+
+        if (chatPendingAttachments.isEmpty()) {
+            chatAttachmentsPanel.setVisible(false);
+            chatAttachmentsPanel.revalidate();
+            chatAttachmentsPanel.repaint();
+            return;
+        }
+        chatAttachmentsPanel.setVisible(true);
+
+        for (ChatAttachment att : chatPendingAttachments) {
+            JPanel chip = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 1));
+            chip.setBackground(new Color(60, 60, 60));
+            chip.setBorder(new EmptyBorder(2, 6, 2, 6));
+
+            String icon = att.error != null ? "❌ " : (att.isImage ? "🖼️ " : "📎 ");
+            JLabel label = new JLabel(icon + att.file.getName());
+            label.setForeground(Color.LIGHT_GRAY);
+            label.setFont(new Font("SansSerif", Font.PLAIN, 11));
+            chip.add(label);
+
+            JButton removeBtn = new JButton("✕");
+            removeBtn.setMargin(new Insets(0, 2, 0, 2));
+            removeBtn.setFocusPainted(false);
+            removeBtn.setContentAreaFilled(false);
+            removeBtn.setForeground(Color.GRAY);
+            removeBtn.setBorder(new EmptyBorder(0, 2, 0, 2));
+            removeBtn.addActionListener(e -> {
+                chatPendingAttachments.remove(att);
+                updateChatAttachmentsUI();
+            });
+            chip.add(removeBtn);
+
+            chatAttachmentsPanel.add(chip);
+        }
+
+        chatAttachmentsPanel.revalidate();
+        chatAttachmentsPanel.repaint();
     }
 
     // ============================================================
@@ -718,25 +887,61 @@ public final class LlmPanel extends JPanel {
         }
         clearSelection();
 
-        sendChatRequest(userPrompt.toString());
+        sendChatRequest(userPrompt.toString(), null, userPrompt.toString());
     }
 
     private void sendManualChat() {
         if (chatStreaming) return;
+
         String text = chatInputArea.getText().trim();
-        if (text.isEmpty()) return;
+        if (text.isEmpty() && chatPendingAttachments.isEmpty()) return;
+
+        StringBuilder prompt = new StringBuilder();
+        StringBuilder display = new StringBuilder();
+        List<String> images = new ArrayList<>();
+
+        if (!text.isEmpty()) {
+            prompt.append(text);
+            display.append(text);
+        }
+
+        for (ChatAttachment att : chatPendingAttachments) {
+            if (att.error != null) continue;
+            if (att.isImage) {
+                if (att.base64 != null) {
+                    images.add(att.base64);
+                    if (display.length() > 0) display.append("\n");
+                    display.append("🖼️ ").append(att.file.getName());
+                }
+            } else {
+                if (prompt.length() > 0) prompt.append("\n\n");
+                prompt.append("[Файл: ").append(att.file.getName()).append("]\n");
+                prompt.append(att.textContent == null ? "" : att.textContent);
+                if (display.length() > 0) display.append("\n");
+                display.append("📎 ").append(att.file.getName());
+            }
+        }
+
+        if (prompt.length() == 0 && images.isEmpty()) return;
+
         chatInputArea.setText("");
-        sendChatRequest(text);
+        chatPendingAttachments.clear();
+        updateChatAttachmentsUI();
+
+        sendChatRequest(prompt.toString(), images, display.toString());
     }
 
-    private void sendChatRequest(String userText) {
-        if (userText == null || userText.trim().isEmpty()) return;
+    private void sendChatRequest(String userText, List<String> images, String displayText) {
+        if (userText == null && (images == null || images.isEmpty())) return;
         if (chatStreaming) return;
 
-        final String finalUserText = userText.trim();
+        final String finalUserText = userText == null ? "" : userText.trim();
+        final List<String> finalImages = images == null ? null : new ArrayList<>(images);
+        final String finalDisplay = (displayText == null || displayText.isEmpty())
+                ? finalUserText : displayText;
         final long reqId = ++chatRequestId;
+        chatStoppedByUser = false;
 
-        // Системный промпт = базовый + «Основной промпт»
         StringBuilder sys = new StringBuilder();
         String base = server.getOllamaSystemPrompt();
         if (base != null && !base.trim().isEmpty()) sys.append(base.trim());
@@ -747,11 +952,9 @@ public final class LlmPanel extends JPanel {
         }
         final String sysPrompt = sys.toString();
 
-        // История ДО текущего сообщения
         final List<OllamaClient.ChatMessage> historySnapshot = new ArrayList<>(chatHistory);
 
-        // UI: USER-пузырь + пустой ASSISTANT-пузырь
-        addChatBubble(LlmChatMessagePanel.Role.USER, finalUserText);
+        addChatBubble(LlmChatMessagePanel.Role.USER, finalDisplay);
         activeAssistantPanel = addChatBubble(LlmChatMessagePanel.Role.ASSISTANT, "");
         synchronized (activeResponseBuffer) { activeResponseBuffer.setLength(0); }
         chatDirty = false;
@@ -767,6 +970,7 @@ public final class LlmPanel extends JPanel {
                 sysPrompt,
                 historySnapshot,
                 finalUserText,
+                finalImages,
                 new OllamaClient.Callbacks() {
                     @Override public void onToken(String token) {
                         if (reqId != chatRequestId) return;
@@ -778,18 +982,30 @@ public final class LlmPanel extends JPanel {
                     @Override public void onDone(String fullText) {
                         SwingUtilities.invokeLater(() -> {
                             if (reqId != chatRequestId) return;
+                            boolean wasAtBottom = isChatAtBottom();
                             String result = fullText == null ? "" : fullText;
                             if (activeAssistantPanel != null) {
                                 activeAssistantPanel.setText(result);
                             }
-                            chatHistory.add(new OllamaClient.ChatMessage("user", finalUserText));
-                            chatHistory.add(new OllamaClient.ChatMessage("assistant", result));
+                            chatHistory.add(new OllamaClient.ChatMessage(
+                                    "user", finalUserText, finalImages));
+                            chatHistory.add(new OllamaClient.ChatMessage(
+                                    "assistant", result));
                             lastAssistantResponse = result;
                             activeAssistantPanel = null;
                             setChatRunning(false);
-                            responseStatusLabel.setText("✓ Готово (" + result.length() + " симв.)");
-                            responseStatusLabel.setForeground(new Color(46, 125, 50));
-                            scrollChatToBottom();
+
+                            if (chatStoppedByUser) {
+                                responseStatusLabel.setText(
+                                        "⏹ Остановлено (" + result.length() + " симв.)");
+                                responseStatusLabel.setForeground(Color.GRAY);
+                                chatStoppedByUser = false;
+                            } else {
+                                responseStatusLabel.setText(
+                                        "✓ Готово (" + result.length() + " симв.)");
+                                responseStatusLabel.setForeground(new Color(46, 125, 50));
+                            }
+                            if (wasAtBottom) scrollChatToBottom();
                         });
                     }
                     @Override public void onError(Throwable error) {
@@ -800,16 +1016,17 @@ public final class LlmPanel extends JPanel {
                                 activeAssistantPanel.setText("**Ошибка:** " + msg);
                             }
                             activeAssistantPanel = null;
+                            chatStoppedByUser = false;
                             setChatRunning(false);
                             responseStatusLabel.setText("✗ Ошибка: " + msg);
                             responseStatusLabel.setForeground(new Color(180, 0, 0));
-                            scrollChatToBottom();
                         });
                     }
                 });
     }
 
     private void stopChatLlm() {
+        chatStoppedByUser = true;
         if (chatClient != null) {
             chatClient.cancel();
         }
@@ -819,11 +1036,13 @@ public final class LlmPanel extends JPanel {
         chatStreaming = running;
         sendBtn.setEnabled(!running);
         chatSendBtn.setEnabled(!running);
+        chatStopBtn.setEnabled(running);
         chatInputArea.setEnabled(!running);
+        chatAttachBtn.setEnabled(!running);
         stopBtn.setEnabled(running);
         selectAllUnsentBtn.setEnabled(!running);
         clearSelectionBtn.setEnabled(!running);
-        clearHistoryBtn.setEnabled(!running);
+        clearRecognizedBtn.setEnabled(!running);
         deleteSelectedBtn.setEnabled(!running);
         clearChatBtn.setEnabled(!running);
         copyLastBtn.setEnabled(!running);
@@ -831,7 +1050,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Чат: пузыри и потоковое обновление
+    //  Чат: пузыри, прокрутка и потоковое обновление
     // ============================================================
 
     private LlmChatMessagePanel addChatBubble(LlmChatMessagePanel.Role role, String text) {
@@ -853,6 +1072,13 @@ public final class LlmPanel extends JPanel {
         return panel;
     }
 
+    /** Находится ли скролл чата внизу (в пределах порога). */
+    private boolean isChatAtBottom() {
+        if (chatScrollPane == null) return true;
+        JScrollBar bar = chatScrollPane.getVerticalScrollBar();
+        return bar.getValue() + bar.getVisibleAmount() >= bar.getMaximum() - BOTTOM_THRESHOLD_PX;
+    }
+
     private void scrollChatToBottom() {
         SwingUtilities.invokeLater(() -> {
             JScrollBar bar = chatScrollPane.getVerticalScrollBar();
@@ -865,16 +1091,29 @@ public final class LlmPanel extends JPanel {
         chatDirty = false;
         if (activeAssistantPanel == null) return;
 
+        JScrollBar bar = chatScrollPane.getVerticalScrollBar();
+        boolean wasAtBottom = isChatAtBottom();
+        int savedValue = bar.getValue();
+
         String text;
         synchronized (activeResponseBuffer) {
             text = activeResponseBuffer.toString();
         }
+
         activeAssistantPanel.setText(text);
+
+        if (wasAtBottom) {
+            scrollChatToBottom();
+        } else {
+            // Пользователь прокрутил вверх — не дёргаем скролл вниз,
+            // восстанавливаем прежнюю позицию после layout-обновления.
+            SwingUtilities.invokeLater(() -> bar.setValue(savedValue));
+        }
+
         if (chatStreaming) {
             responseStatusLabel.setText("⏳ Генерация… (" + text.length() + " симв.)");
             responseStatusLabel.setForeground(new Color(200, 120, 0));
         }
-        scrollChatToBottom();
     }
 
     // ============================================================
