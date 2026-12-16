@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
 
     <groupId>ru.miacomsoft</groupId>
-    <artifactId>stenographer-server</artifactId>
+    <artifactId>server_message</artifactId>
     <version>1.0</version>
     <packaging>jar</packaging>
 
