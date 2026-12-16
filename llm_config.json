@@ -9,7 +9,7 @@
   "ollamaUrl": "http://192.168.131.221:11434",
   "ollamaModel": "qwen3-coder:30b",
   "govorilkaVolume": 100,
-  "govorilkaExePath": "",
+  "govorilkaExePath": "C:\\ProjectJava\\AI_Agent\\Server_message.git\\Govorilka_cp\\Govorilka_cp.exe",
   "ollamaKeepAlive": true,
   "govorilkaSpeed": 90,
   "govorilkaAutoRead": true

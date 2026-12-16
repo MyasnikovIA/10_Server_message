@@ -33,19 +33,30 @@ import java.util.regex.Pattern;
 /**
  * Вкладка «🤖 LLM» в ServerGUI.
  *
- * Добавлено:
- *   • кнопки управления озвучкой (Govorilka):
- *       - ⚙ Настройки Govorilka;
- *       - ☑ Автоозвучка (автоматически озвучивать ответ LLM);
- *       - 🔊 Озвучить (последний ответ LLM);
- *       - ⏹ Стоп озвучки (прерывает текущую озвучку);
- *   • при включённой автоозвучке токены LLM поставляются в
- *     GovorilkaService по мере поступления; предложения вырезаются
- *     по границам (. ! ? …) или при начале блока кода ``` — блоки кода
- *     не озвучиваются;
- *   • после нажатия «Стоп озвучки» следующее сообщение снова озвучивается
- *     (startStreaming() сбрасывает stopped);
- *   • при выходе JVM shutdown-hook останавливает текущий процесс Govorilka_cp.exe.
+ * Слева (WEST): панель источников (LlmDeviceFilterPanel) с чекбоксами.
+ *   При выключении источника новые сообщения от него не добавляются
+ *   в список LLM. При повторном включении пропущенные сообщения
+ *   НЕ подгружаются — добавляются только новые, пришедшие после включения.
+ *
+ * Центральная часть — JSplitPane:
+ *   Левая панель:
+ *     • основное поле промпта (для чата);
+ *     • кнопки-пресеты;
+ *     • список финальных сообщений (хронологически);
+ *     • клик по тексту / чекбоксу — toggle выбора;
+ *     • на каждой строке: 📋 / 🔁 / 🔀 / ✕;
+ *     • кнопки: «Все неотправленные», «Снять выбор», «Очистить распознанные»,
+ *       «▶ Отправить в LLM», «■ Стоп», «🗑 Удалить выбранные».
+ *   Правая панель (чат LLM):
+ *     • шапка: ⚙ Ollama, ⚙ Govorilka, ☑ Автоозвучка, 🔊 Озвучить,
+ *       ⏹ Стоп озвучки, 🗑 Очистить историю чата, 📋 ответ, 📋 код;
+ *     • область сообщений (карточки USER/ASSISTANT, потоковое обновление);
+ *     • снизу: 📎, поле ввода, Send + Стоп.
+ *
+ * ВАЖНО:
+ *   • «▶ Отправить в LLM» и ручной ввод — ДИАЛОГ С ИСТОРИЕЙ (chatHistory).
+ *   • Перефразирование (🔁 / 🔀) — автономный одиночный запрос БЕЗ истории.
+ *   • При автоозвучке токены LLM → GovorilkaService (блоки кода не озвучиваются).
  */
 public final class LlmPanel extends JPanel {
 
@@ -143,15 +154,12 @@ public final class LlmPanel extends JPanel {
         chatFlushTimer.setRepeats(true);
         chatFlushTimer.start();
 
-        // Синхронизируем настройки Govorilka из TranscriptServer
         syncGovorilkaFromServer();
 
-        // Таймер контроля кнопки «Стоп озвучки»
         speechMonitorTimer = new Timer(300, e -> updateSpeechControls());
         speechMonitorTimer.setRepeats(true);
         speechMonitorTimer.start();
 
-        // Останавливаем Govorilka при выходе JVM
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try { govorilka.stop(); } catch (Exception ignored) {}
         }, "llm-govorilka-shutdown"));
@@ -171,10 +179,11 @@ public final class LlmPanel extends JPanel {
         setBorder(new EmptyBorder(8, 8, 8, 8));
 
         deviceFilterPanel = new LlmDeviceFilterPanel();
+        // ВАЖНО: при повторном включении источника НЕ подгружаем пропущенные
+        // сообщения — новые сообщения будут добавляться через FinalEntryListener
+        // по мере поступления, пока галочка включена.
         deviceFilterPanel.setListener((clientName, enabled) -> {
-            if (enabled) {
-                SwingUtilities.invokeLater(this::refreshEntriesFromServer);
-            }
+            // no-op: не вызываем refreshEntriesFromServer() при enabled=true
         });
 
         innerSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
@@ -618,7 +627,6 @@ public final class LlmPanel extends JPanel {
             chatClient.cancel();
             chatClient = null;
         }
-        // Прерываем озвучку, если она ещё идёт
         try { govorilka.stop(); } catch (Exception ignored) {}
 
         activeAssistantPanel = null;
@@ -977,7 +985,6 @@ public final class LlmPanel extends JPanel {
         final long reqId = ++chatRequestId;
         chatStoppedByUser = false;
 
-        // Автоозвучка: стартуем потоковый режим Govorilka
         final boolean autoRead = autoReadCheck != null && autoReadCheck.isSelected();
         if (autoRead) {
             try { govorilka.startStreaming(); } catch (Exception ignored) {}
@@ -1078,7 +1085,6 @@ public final class LlmPanel extends JPanel {
     private void stopChatLlm() {
         chatStoppedByUser = true;
         if (chatClient != null) chatClient.cancel();
-        // Прерываем и озвучку этого же ответа (если она шла)
         try { govorilka.stop(); } catch (Exception ignored) {}
     }
 
@@ -1337,12 +1343,6 @@ public final class LlmPanel extends JPanel {
         }
     }
 
-    /**
-     * Озвучить последний полученный ответ LLM.
-     * Используем потоковый API (startStreaming + feedStream + finishStream) —
-     * он сам вызывает stop() и сбрасывает внутренний stopped, поэтому
-     * после предыдущей остановки снова работает.
-     */
     private void speakLastResponse() {
         String text = lastAssistantResponse;
         if (text == null || text.isBlank()) {
