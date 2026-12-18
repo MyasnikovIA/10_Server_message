@@ -37,9 +37,7 @@ public class ClientSession {
     }
 
     /**
-     * Полностью удалить запись из сессии (используется кнопкой ✕ в LlmPanel
-     * и «Удалить все»). Убирает из entries, из selectedEntriesInOrder
-     * и сбрасывает currentPartialEntry, если совпало.
+     * Полностью удалить запись из сессии и удалить связанные с ней файлы картинок.
      */
     public void removeEntry(TranscriptEntry entry) {
         if (entry == null) return;
@@ -48,10 +46,19 @@ public class ClientSession {
             currentPartialEntry = null;
         }
         selectedEntriesInOrder.remove(entry);
+        entry.deleteImageFiles();
         updateActivity();
     }
 
+    /**
+     * Очистить все записи и удалить все связанные файлы картинок.
+     */
     public void clearEntries() {
+        for (TranscriptEntry entry : entries) {
+            if (entry != null) {
+                entry.deleteImageFiles();
+            }
+        }
         entries.clear();
         currentPartialEntry = null;
         selectedEntriesInOrder.clear();

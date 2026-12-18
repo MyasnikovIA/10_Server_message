@@ -1,5 +1,7 @@
 package ru.miacomsoft.server.model;
 
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -9,13 +11,12 @@ public class TranscriptEntry {
 
     /**
      * Прикреплённое изображение к текстовой записи (rich-сообщение из плагина).
-     * В тексте записи ему соответствует плейсхолдер [IMG_n: alt] в нужном месте.
      */
     public static final class AttachedImage {
-        private final String id;       // "IMG_1", "IMG_2", ...
-        private final String alt;      // alt / title / "svg" / "canvas"
-        private final String base64;   // PNG/JPEG base64 (без data: префикса)
-        private final String path;     // абсолютный путь к сохранённому файлу на диске
+        private final String id;
+        private final String alt;
+        private final String base64;
+        private final String path;
         private final int width;
         private final int height;
 
@@ -108,78 +109,44 @@ public class TranscriptEntry {
                 ? null : new ArrayList<>(attachedImages);
     }
 
-    public String getId() {
-        return id;
-    }
+    public String getId() { return id; }
 
-    public long getCreatedAtMillis() {
-        return createdAtMillis;
-    }
+    public long getCreatedAtMillis() { return createdAtMillis; }
 
-    public String getText() {
-        return text;
-    }
+    public String getText() { return text; }
 
-    public void setText(String text) {
-        this.text = text;
-    }
+    public void setText(String text) { this.text = text; }
 
-    public String getTimestamp() {
-        return timestamp;
-    }
+    public String getTimestamp() { return timestamp; }
 
-    public boolean isPartial() {
-        return isPartial;
-    }
+    public boolean isPartial() { return isPartial; }
 
-    public boolean isFinalized() {
-        return isFinalized;
-    }
+    public boolean isFinalized() { return isFinalized; }
 
     public void setFinalized(boolean finalized) {
         isFinalized = finalized;
-        if (finalized) {
-            isPartial = false;
-        }
+        if (finalized) isPartial = false;
     }
 
-    public boolean isSelected() {
-        return selected;
-    }
+    public boolean isSelected() { return selected; }
 
-    public void setSelected(boolean selected) {
-        this.selected = selected;
-    }
+    public void setSelected(boolean selected) { this.selected = selected; }
 
-    public boolean isSentToLlm() {
-        return sentToLlm;
-    }
+    public boolean isSentToLlm() { return sentToLlm; }
 
-    public void setSentToLlm(boolean sentToLlm) {
-        this.sentToLlm = sentToLlm;
-    }
+    public void setSentToLlm(boolean sentToLlm) { this.sentToLlm = sentToLlm; }
 
     // ---- Одиночное изображение ----
 
-    public boolean isImage() {
-        return isImage;
-    }
+    public boolean isImage() { return isImage; }
 
-    public String getImageBase64() {
-        return imageBase64;
-    }
+    public String getImageBase64() { return imageBase64; }
 
-    public String getImagePath() {
-        return imagePath;
-    }
+    public String getImagePath() { return imagePath; }
 
-    public int getImageWidth() {
-        return imageWidth;
-    }
+    public int getImageWidth() { return imageWidth; }
 
-    public int getImageHeight() {
-        return imageHeight;
-    }
+    public int getImageHeight() { return imageHeight; }
 
     // ---- Прикреплённые изображения (rich) ----
 
@@ -193,19 +160,10 @@ public class TranscriptEntry {
                 : Collections.unmodifiableList(attachedImages);
     }
 
-    /**
-     * Удобный геттер: true для любой записи с картинками
-     * (одиночное изображение ИЛИ rich с attachedImages).
-     */
     public boolean hasAnyImages() {
         return isImage || hasAttachedImages();
     }
 
-    /**
-     * Собирает все base64-изображения записи в порядке следования в тексте.
-     * Для одиночного изображения вернёт singleton-список,
-     * для rich — список в порядке появления в attachedImages.
-     */
     public List<String> getAllImageBase64() {
         List<String> result = new ArrayList<>();
         if (isImage && imageBase64 != null && !imageBase64.isEmpty()) {
@@ -219,6 +177,34 @@ public class TranscriptEntry {
             }
         }
         return result;
+    }
+
+    /**
+     * Удаляет с диска все файлы изображений, связанные с этой записью.
+     * Безопасно вызывать повторно (deleteIfExists).
+     */
+    public void deleteImageFiles() {
+        if (imagePath != null && !imagePath.isEmpty()) {
+            deleteFileQuietly(imagePath);
+        }
+        if (attachedImages != null) {
+            for (AttachedImage img : attachedImages) {
+                if (img != null && img.getPath() != null && !img.getPath().isEmpty()) {
+                    deleteFileQuietly(img.getPath());
+                }
+            }
+        }
+    }
+
+    private static void deleteFileQuietly(String path) {
+        try {
+            boolean deleted = Files.deleteIfExists(Paths.get(path));
+            if (deleted) {
+                System.out.println("Удалён файл изображения: " + path);
+            }
+        } catch (Exception e) {
+            System.err.println("Не удалось удалить файл изображения " + path + ": " + e.getMessage());
+        }
     }
 
     @Override

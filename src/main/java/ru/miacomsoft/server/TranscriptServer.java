@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 
 public class TranscriptServer {
     private static final int PORT = 8080;
@@ -98,6 +99,9 @@ public class TranscriptServer {
     private final List<FinalEntryListener> finalEntryListeners = new CopyOnWriteArrayList<>();
 
     public TranscriptServer() {
+        // При старте удаляем файлы картинок от предыдущей сессии
+        cleanImagesDirectoryOnStartup();
+
         this.clients = new ConcurrentHashMap<>();
         loadLlmConfig();
 
@@ -123,6 +127,36 @@ public class TranscriptServer {
         vkService.updateConfig(
                 vkTransportType, vkComPort, vkWifiIp, vkWifiPort,
                 vkSpeed, vkHomeAfterEnter, vkIdeMode, vkHumanTyping);
+    }
+
+    /**
+     * Удаляет все файлы из папки images при старте сервера
+     * (остатки от предыдущей сессии).
+     */
+    private void cleanImagesDirectoryOnStartup() {
+        if (!Files.exists(IMAGES_DIR) || !Files.isDirectory(IMAGES_DIR)) {
+            return;
+        }
+        int deleted = 0;
+        try (Stream<Path> stream = Files.list(IMAGES_DIR)) {
+            List<Path> files = new ArrayList<>();
+            stream.filter(Files::isRegularFile).forEach(files::add);
+            for (Path p : files) {
+                try {
+                    if (Files.deleteIfExists(p)) {
+                        deleted++;
+                    }
+                } catch (Exception e) {
+                    System.err.println("Не удалось удалить старый файл изображения "
+                            + p + ": " + e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Ошибка очистки папки images при старте: " + e.getMessage());
+        }
+        if (deleted > 0) {
+            System.out.println("Очищено старых файлов изображений при старте: " + deleted);
+        }
     }
 
     public void addFinalEntryListener(FinalEntryListener listener) {
@@ -531,7 +565,7 @@ public class TranscriptServer {
         ClientSession session = clients.get(clientName);
         if (session != null) {
             session.clearEntries();
-            gui.updateClientPanel(clientName);
+            if (gui != null) gui.updateClientPanel(clientName);
         }
     }
 
@@ -539,7 +573,7 @@ public class TranscriptServer {
         for (ClientSession session : clients.values()) {
             session.clearEntries();
         }
-        gui.refreshAllPanels();
+        if (gui != null) gui.refreshAllPanels();
     }
 
     public void notifyEntryChanged(String clientName) {
@@ -680,7 +714,7 @@ public class TranscriptServer {
     }
 
     // ============================================================
-    //  Обработка одиночного изображения (скриншот выделенной области)
+    //  Обработка одиночного изображения
     // ============================================================
 
     private String handleImage(String clientName, String base64, String timestamp) {
@@ -724,7 +758,7 @@ public class TranscriptServer {
     }
 
     // ============================================================
-    //  Обработка rich-сообщения: текст + прикреплённые картинки
+    //  Обработка rich-сообщения
     // ============================================================
 
     private String handleRich(String clientName, String jsonText, String timestamp) {
@@ -817,9 +851,6 @@ public class TranscriptServer {
         return clean;
     }
 
-    /**
-     * Чтение ширины/высоты из PNG-заголовка (IHDR).
-     */
     private static int[] readPngDimensions(byte[] bytes) {
         if (bytes == null || bytes.length < 24) return null;
         if ((bytes[0] & 0xFF) != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G') {
