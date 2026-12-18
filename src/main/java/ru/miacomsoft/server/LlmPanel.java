@@ -69,6 +69,7 @@ public final class LlmPanel extends JPanel {
     private JButton clearRecognizedBtn;
     private JButton deleteSelectedBtn;
     private JButton sendBtn;
+    private JButton copyRequestBtn; // NEW
     private JButton sendSelectedToVkBtn;
     private JButton speakSelectedBtn;
     private JButton stopBtn;
@@ -261,8 +262,17 @@ public final class LlmPanel extends JPanel {
         sendBtn = new JButton("▶ Отправить в LLM");
         sendBtn.setBackground(new Color(46, 125, 50));
         sendBtn.setForeground(Color.WHITE);
+        sendBtn.setToolTipText(
+                "Отправить выбранные (в порядке выбора) как сообщение чата с историей");
         sendBtn.addActionListener(e -> sendSelectedToLlm());
         btnPanel.add(sendBtn);
+
+        // NEW: кнопка подготовки запроса (промпт + выбранные сообщения) в буфер обмена
+        copyRequestBtn = new JButton("📋 Копировать запрос (с промптом)");
+        copyRequestBtn.setToolTipText(
+                "Собрать основной промпт + выбранные сообщения в буфер обмена (без отправки в LLM)");
+        copyRequestBtn.addActionListener(e -> copySelectedWithPromptToClipboard());
+        btnPanel.add(copyRequestBtn);
 
         sendSelectedToVkBtn = new JButton("📤 Выбранные на ВК");
         sendSelectedToVkBtn.setBackground(new Color(0, 120, 200));
@@ -616,6 +626,67 @@ public final class LlmPanel extends JPanel {
         if (sb.length() == 0) return;
         Toolkit.getDefaultToolkit().getSystemClipboard()
                 .setContents(new StringSelection(sb.toString()), null);
+    }
+
+    // ============================================================
+    //  НОВАЯ КНОПКА: собрать промпт + выбранные сообщения → буфер
+    // ============================================================
+
+    private void copySelectedWithPromptToClipboard() {
+        List<EntryRow> selected = new ArrayList<>();
+        for (EntryRow r : selectionOrder) {
+            if (r != null && entryRows.contains(r) && !r.isRephrasing()) {
+                selected.add(r);
+            }
+        }
+
+        if (selected.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Не выбрано ни одного сообщения.",
+                    "Внимание", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        // Собираем промпт так же, как sendChatRequest()
+        StringBuilder promptBuf = new StringBuilder();
+        String base = server.getOllamaSystemPrompt();
+        if (base != null && !base.trim().isEmpty()) {
+            promptBuf.append(base.trim());
+        }
+        String extra = promptArea.getText() == null ? "" : promptArea.getText().trim();
+        if (!extra.isEmpty()) {
+            if (promptBuf.length() > 0) promptBuf.append("\n\n");
+            promptBuf.append(extra);
+        }
+
+        // Собираем выбранные сообщения в порядке выбора
+        StringBuilder entriesBuf = new StringBuilder();
+        for (int i = 0; i < selected.size(); i++) {
+            if (i > 0) entriesBuf.append("\n\n");
+            entriesBuf.append(selected.get(i).entry.getText());
+        }
+
+        // Итоговый текст: промпт + сообщения
+        StringBuilder result = new StringBuilder();
+        if (promptBuf.length() > 0) {
+            result.append(promptBuf).append("\n\n");
+        }
+        result.append(entriesBuf);
+
+        String finalText = result.toString().trim();
+        if (finalText.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Итоговый запрос пуст.",
+                    "Внимание", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        copyText(finalText);
+
+        responseStatusLabel.setText(
+                "📋 Запрос скопирован в буфер (" + finalText.length() + " симв., " +
+                        selected.size() + " сообщ.)");
+        responseStatusLabel.setForeground(new Color(46, 125, 50));
     }
 
     private void sendSelectedToVk() {
@@ -1259,6 +1330,7 @@ public final class LlmPanel extends JPanel {
     private void setChatRunning(boolean running) {
         chatStreaming = running;
         sendBtn.setEnabled(!running);
+        copyRequestBtn.setEnabled(!running); // NEW
         sendSelectedToVkBtn.setEnabled(!running);
         speakSelectedBtn.setEnabled(!running);
         chatSendBtn.setEnabled(!running);
@@ -1694,7 +1766,7 @@ public final class LlmPanel extends JPanel {
                 JPanel thumbsPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 6));
                 thumbsPanel.setOpaque(false);
                 for (TranscriptEntry.AttachedImage img : entry.getAttachedImages()) {
-                    if (isTinyAttachedImage(img)) continue; // не показываем иконки
+                    if (isTinyAttachedImage(img)) continue;
                     ImageIcon thumb = getAttachedThumbnail(entry, img);
                     if (thumb == null) continue;
                     JPanel cell = new JPanel(new BorderLayout(0, 2));

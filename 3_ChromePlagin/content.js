@@ -1,5 +1,5 @@
-// content.js - Multi-Block Text Copier (v2.3)
-// R/К — выбор элемента: картинка → [IMAGE], блок → [RICH] (чистый текст + картинки)
+// content.js - Multi-Block Text Copier (v2.4)
+// R/К — выбор элемента: картинка → [IMAGE], блок → [RICH] (чистый Markdown + MathML/LaTeX + картинки)
 // S/Ы — выделение области курсором → скриншот → [IMAGE]
 (function () {
   'use strict';
@@ -64,9 +64,9 @@
 
   function printHotkeys() {
     console.log('📌 Горячие клавиши Multi-Block Text Copier:');
-    console.log('   • Q + W  /  Й + Ц — скопировать блоки (описание + код + картинки)');
+    console.log('   • Q + W  /  Й + Ц — скопировать блоки (MD + картинки)');
     console.log('   • T / Е           — скопировать блоки (дубль)');
-    console.log('   • R / К           — выбрать элемент (текст или картинку)');
+    console.log('   • R / К           — выбрать элемент (MD или картинку)');
     console.log('   • S / Ы           — выделить область и отправить как картинку');
     console.log('   • Esc             — отменить выбор/выделение');
     console.log('   • Ctrl + Shift + Y — скопировать блоки (глобальная команда)');
@@ -129,7 +129,7 @@
       .catch((err) => console.warn('⚠️ Не удалось очистить буфер:', err));
   }
 
-  // ========== RICH (текст со структурой + вложенные картинки) ==========
+  // ========== RICH (Markdown + вложенные картинки) ==========
   function copyRichAndSend(rich, sourceDesc) {
     if (!rich || !rich.text || !rich.text.trim()) {
       console.warn('⚠️ Нет текста для копирования');
@@ -193,10 +193,9 @@
   function isTinyImage(w, h) {
     const ww = Number(w) || 0;
     const hh = Number(h) || 0;
-    if (ww <= 0 || hh <= 0) return false; // неизвестные размеры не отсекаем здесь
+    if (ww <= 0 || hh <= 0) return false;
     const mn = Math.min(ww, hh);
     const mx = Math.max(ww, hh);
-    // Отсекаем иконки 24×24, 16×16, полоски 14×471 и т.п.
     return (mn < 32 || mx < 48);
   }
 
@@ -212,7 +211,6 @@
     const tag = el.tagName;
     if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'OPTION') return true;
     if (el.getAttribute && el.getAttribute('role') === 'button') return true;
-
     const cls = getClassName(el).toLowerCase();
     const txt = (el.textContent || '').trim();
     if (cls && /(^|\s)(btn|button|icon|toolbar|tab-bar|scrollbar|slider|menu|copy|close)(\s|$)/.test(cls)) {
@@ -259,15 +257,12 @@
     return false;
   }
 
-  // ========== РАСТЕРИЗАЦИЯ DOM-КАРТИНКИ ЧЕРЕЗ CANVAS ==========
+  // ========== РАСТЕРИЗАЦИЯ КАРТИНОК ==========
   function rasterizeImageElement(imgEl, callback) {
     try {
       const w = imgEl.naturalWidth || imgEl.width;
       const h = imgEl.naturalHeight || imgEl.height;
-      if (!w || !h) {
-        callback(null);
-        return;
-      }
+      if (!w || !h) { callback(null); return; }
       const maxSide = 1600;
       let dw = w, dh = h;
       if (Math.max(w, h) > maxSide) {
@@ -284,15 +279,9 @@
       ctx.drawImage(imgEl, 0, 0, dw, dh);
       const pngUrl = canvas.toDataURL('image/png');
       const comma = pngUrl.indexOf(',');
-      if (comma > 0) {
-        callback({ base64: pngUrl.substring(comma + 1), width: dw, height: dh });
-      } else {
-        callback(null);
-      }
-    } catch (e) {
-      // SecurityError (tainted canvas) или другая ошибка — fallback будет в вызывающем коде
-      callback(null);
-    }
+      if (comma > 0) callback({ base64: pngUrl.substring(comma + 1), width: dw, height: dh });
+      else callback(null);
+    } catch (e) { callback(null); }
   }
 
   function rasterizeSvgElementToDataUrl(svgElement) {
@@ -330,7 +319,6 @@
         height: dh
       };
     } catch (e) {
-      console.warn('rasterizeSvgElement error:', e);
       return null;
     }
   }
@@ -361,15 +349,11 @@
           const base64 = comma > 0 ? pngUrl.substring(comma + 1) : '';
           if (base64) callback({ base64: base64, width: dw, height: dh });
           else callback(null);
-        } catch (e) {
-          callback(null);
-        }
+        } catch (e) { callback(null); }
       };
       img.onerror = function () { callback(null); };
       img.src = dataUrl;
-    } catch (e) {
-      callback(null);
-    }
+    } catch (e) { callback(null); }
   }
 
   // ========== РАЗРЕШЕНИЕ КАРТИНОК В BASE64 ==========
@@ -387,16 +371,12 @@
     }
 
     function handleItem(img, idx) {
-      // 1) Если есть DOM-элемент <img> и он загружен — пробуем canvas (blob:, data:, CORS)
       if (img.elem && img.elem.tagName === 'IMG' && img.elem.naturalWidth > 0) {
         rasterizeImageElement(img.elem, (res) => {
           if (res && res.base64) {
             finishOne(idx, {
-              id: img.id,
-              alt: img.alt || '',
-              base64: res.base64,
-              width: res.width || img.width || 0,
-              height: res.height || img.height || 0
+              id: img.id, alt: img.alt || '',
+              base64: res.base64, width: res.width || img.width || 0, height: res.height || img.height || 0
             });
           } else {
             fallbackSrc(img, idx);
@@ -409,10 +389,7 @@
 
     function fallbackSrc(img, idx) {
       const src = img.src || '';
-      if (!src) {
-        finishOne(idx, null);
-        return;
-      }
+      if (!src) { finishOne(idx, null); return; }
 
       if (img.svg || src.startsWith('data:image/svg+xml')) {
         rasterizeSvgDataUrlToPng(src, img.width, img.height, (res) => {
@@ -433,21 +410,15 @@
             base64: src.substring(comma + 1),
             width: img.width || 0, height: img.height || 0
           });
-        } else {
-          finishOne(idx, null);
-        }
+        } else finishOne(idx, null);
         return;
       }
 
       chrome.runtime.sendMessage({ action: 'fetchImageBase64', url: src }, (resp) => {
         if (chrome.runtime.lastError || !resp || !resp.ok) {
-          console.warn('⚠️ Не удалось получить картинку ' + img.id + ': ' +
-            (chrome.runtime.lastError ? chrome.runtime.lastError.message :
-              (resp && resp.error ? resp.error : 'нет ответа')));
           finishOne(idx, null);
           return;
         }
-
         const mime = (resp.mime || '').toLowerCase();
         if (mime.includes('svg')) {
           const svgDataUrl = 'data:image/svg+xml;base64,' + resp.base64;
@@ -460,7 +431,6 @@
           });
           return;
         }
-
         finishOne(idx, {
           id: img.id, alt: img.alt || '',
           base64: resp.base64,
@@ -470,11 +440,7 @@
       });
     }
 
-    if (images.length === 0) {
-      onDone([]);
-      return;
-    }
-
+    if (images.length === 0) { onDone([]); return; }
     images.forEach((img, idx) => handleItem(img, idx));
   }
 
@@ -500,9 +466,9 @@
         if (rich.text.trim()) {
           if (allText) allText += '\n\n';
           if (block.name === 'КОД') {
-            allText += `// === ${block.name.toUpperCase()} ===\n${transformCode(rich.text)}`;
+            allText += `## КОД\n\n\`\`\`\n${rich.text}\n\`\`\``;
           } else {
-            allText += `// === ${block.name.toUpperCase()} ===\n${rich.text}`;
+            allText += rich.text;
           }
           if (block.name !== 'КОД' && rich.images && rich.images.length > 0) {
             allImages = allImages.concat(rich.images);
@@ -518,7 +484,55 @@
     }
   }
 
-  // ========== ЧИСТАЯ КОНВЕРТАЦИЯ HTML → MARKDOWN + КАРТИНКИ ==========
+  // ========== MATH / KATEX → LATEX ==========
+  function extractMathLatex(el) {
+    if (!el) return '';
+    // 1) KaTeX / MathML: ищем <annotation encoding="application/x-tex">
+    let ann = null;
+    try {
+      ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+    } catch (e) {}
+    if (ann) {
+      const tex = (ann.textContent || '').trim();
+      if (tex) return tex;
+    }
+    // 2) Если внутри есть .katex-html / .katex-mathml — берём первый .katex-mathml или textContent без дублей
+    if (el.querySelector) {
+      const mathml = el.querySelector('.katex-mathml math, math');
+      if (mathml && mathml !== el) {
+        const innerAnn = mathml.querySelector('annotation');
+        if (innerAnn && innerAnn.textContent) return innerAnn.textContent.trim();
+      }
+    }
+    // 3) fallback: textContent, но без <annotation>
+    try {
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll('annotation').forEach(n => n.remove());
+      const t = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+      return t;
+    } catch (e) {
+      return (el.textContent || '').trim();
+    }
+  }
+
+  function isDisplayMath(el, mathEl) {
+    if (!el) return false;
+    if (el.classList && el.classList.contains('katex-display')) return true;
+    if (el.closest && el.closest('.katex-display')) return true;
+    if (mathEl) {
+      const disp = mathEl.getAttribute && mathEl.getAttribute('display');
+      if (disp === 'block') return true;
+    }
+    if (el.closest) {
+      try {
+        const st = window.getComputedStyle(el);
+        if (st.display === 'block' && mathEl && mathEl.getAttribute('display') === 'block') return true;
+      } catch (e) {}
+    }
+    return false;
+  }
+
+  // ========== КОНВЕРТАЦИЯ HTML → MARKDOWN + КАРТИНКИ ==========
   function convertToRichText(rootElement) {
     const images = [];
     let imgCounter = 0;
@@ -536,7 +550,8 @@
         id, src: src || '', alt: alt || '', width: w, height: h,
         svg: !!svg, elem: elem || null
       });
-      return '[' + id + (alt ? ': ' + alt : '') + ']';
+      const altSafe = (alt || '').replace(/[\[\]]/g, ' ');
+      return '![' + altSafe + '](' + id + ')';
     }
 
     function processTextNode(node, inCode) {
@@ -544,17 +559,42 @@
       if (!text) return '';
       if (inCode) return text;
       text = text.replace(/\u00a0/g, ' ');
-      // Схлопываем пробелы/переносы в обычном тексте
       text = text.replace(/\s+/g, ' ');
       return text;
     }
 
     function processElement(el, inCode) {
       if (!el || el.nodeType !== Node.ELEMENT_NODE) return '';
-      if (isElementHidden(el)) return '';
+      if (!inCode && isElementHidden(el)) return '';
       if (!inCode && isUiControlElement(el)) return '';
 
       const tag = el.tagName.toLowerCase();
+
+      // ---- MathML / KaTeX (до isElementHidden, т.к. mathml/katex-html могут быть скрыты стилями) ----
+      if (!inCode) {
+        if (el.classList && (el.classList.contains('katex') || el.classList.contains('katex-display'))) {
+          const mathEl = el.querySelector('math');
+          const tex = extractMathLatex(mathEl || el);
+          if (!tex) return '';
+          if (isDisplayMath(el, mathEl)) return '\n\n$$\n' + tex + '\n$$\n\n';
+          return '$' + tex + '$';
+        }
+        if (tag === 'math') {
+          // Если math внутри .katex, его обработает родитель .katex, но если мы зашли напрямую:
+          if (el.closest && el.closest('.katex')) return '';
+          const tex = extractMathLatex(el);
+          if (!tex) return '';
+          if (isDisplayMath(el, el)) return '\n\n$$\n' + tex + '\n$$\n\n';
+          return '$' + tex + '$';
+        }
+        // Служебные узлы внутри MathML/KaTeX пропускаем, если попали сюда
+        if (['semantics', 'annotation', 'annotation-xml', 'mrow', 'mi', 'mo', 'mn', 'mtext', 'msup', 'msub', 'mfrac', 'msqrt', 'mroot', 'mtable', 'mtr', 'mtd'].includes(tag)) {
+          return '';
+        }
+        if (el.classList && (el.classList.contains('katex-mathml') || el.classList.contains('katex-html'))) {
+          return '';
+        }
+      }
 
       if (tag === 'source' || tag === 'track' || tag === 'wbr') return '';
 
@@ -586,7 +626,7 @@
 
         const alt = (el.getAttribute('alt') || el.getAttribute('title') || '').trim();
         const isSvg = absSrc.toLowerCase().includes('.svg') || absSrc.startsWith('data:image/svg+xml');
-        return '\n' + addImage(absSrc, alt, w, h, isSvg, el) + '\n';
+        return '\n\n' + addImage(absSrc, alt, w, h, isSvg, el) + '\n\n';
       }
 
       if (tag === 'canvas') {
@@ -598,7 +638,7 @@
         try {
           const dataUrl = el.toDataURL('image/png');
           if (!dataUrl || dataUrl === 'data:,') return '';
-          return '\n' + addImage(dataUrl, el.getAttribute('aria-label') || 'canvas', w, h, false, el) + '\n';
+          return '\n\n' + addImage(dataUrl, el.getAttribute('aria-label') || 'canvas', w, h, false, el) + '\n\n';
         } catch (e) { return ''; }
       }
 
@@ -622,7 +662,7 @@
         const svgInfo = rasterizeSvgElementToDataUrl(el);
         if (!svgInfo) return '';
         const alt = (el.getAttribute('aria-label') || el.getAttribute('role') || 'svg').trim();
-        return '\n' + addImage(svgInfo.dataUrl, alt, svgInfo.width, svgInfo.height, true, el) + '\n';
+        return '\n\n' + addImage(svgInfo.dataUrl, alt, svgInfo.width, svgInfo.height, true, el) + '\n\n';
       }
 
       if (tag === 'picture') {
@@ -631,7 +671,7 @@
         return res;
       }
 
-      // ---- background-image на крупном блоке ----
+      // ---- background-image ----
       if (['div', 'section', 'figure', 'span', 'a'].includes(tag)) {
         const bgUrl = getBackgroundImageUrl(el);
         if (bgUrl) {
@@ -643,23 +683,29 @@
             let absSrc = bgUrl;
             try { absSrc = new URL(bgUrl, document.baseURI).href; } catch (e) {}
             const isSvg = absSrc.toLowerCase().includes('.svg') || absSrc.startsWith('data:image/svg+xml');
-            return '\n' + addImage(absSrc, 'background', w, h, isSvg, null) + '\n';
+            return '\n\n' + addImage(absSrc, 'background', w, h, isSvg, null) + '\n\n';
           }
         }
       }
 
-      // ---- Таблицы ----
+      // ---- Таблицы (GFM Markdown) ----
       if (tag === 'table') {
         const rows = [];
         const trs = el.querySelectorAll('tr');
         trs.forEach((row) => {
-          const cells = Array.from(row.querySelectorAll('td, th')).map((cell) =>
-            (cell.textContent || '').trim().replace(/\s+/g, ' ')
-          );
+          const cells = Array.from(row.querySelectorAll('td, th')).map((cell) => {
+            let cellText = '';
+            for (const child of cell.childNodes) {
+              if (child.nodeType === Node.TEXT_NODE) cellText += processTextNode(child, false);
+              else if (child.nodeType === Node.ELEMENT_NODE) cellText += processElement(child, false);
+            }
+            return cellText.replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim();
+          });
           if (cells.length > 0) rows.push('| ' + cells.join(' | ') + ' |');
         });
         if (rows.length > 0) {
-          const sep = '| ' + rows[0].split('|').slice(1, -1).map(() => '---').join(' | ') + ' |';
+          const colCount = rows[0].split('|').length - 2;
+          const sep = '| ' + Array.from({ length: colCount }, () => '---').join(' | ') + ' |';
           return '\n\n' + rows[0] + '\n' + sep + '\n' + rows.slice(1).join('\n') + '\n\n';
         }
         return '';
@@ -678,7 +724,7 @@
         return '\n\n' + '#'.repeat(level) + ' ' + inner + '\n\n';
       }
 
-      // ---- Параграф / блоки ----
+      // ---- Абзацы ----
       if (tag === 'p') {
         let inner = '';
         for (const child of el.childNodes) {
@@ -691,8 +737,9 @@
       }
 
       if (tag === 'br') return '\n';
-      if (tag === 'hr') return '\n---\n';
+      if (tag === 'hr') return '\n\n---\n\n';
 
+      // ---- Списки ----
       if (tag === 'li') {
         let inner = '';
         for (const child of el.childNodes) {
@@ -701,7 +748,12 @@
         }
         inner = inner.trim().replace(/\n+/g, ' ');
         if (!inner) return '';
-        return '\n• ' + inner;
+        const isOrdered = el.parentElement && el.parentElement.tagName.toLowerCase() === 'ol';
+        if (isOrdered) {
+          const idx = Array.from(el.parentElement.children).indexOf(el) + 1;
+          return '\n' + idx + '. ' + inner;
+        }
+        return '\n- ' + inner;
       }
 
       if (tag === 'ul' || tag === 'ol') {
@@ -709,9 +761,10 @@
         for (const child of el.childNodes) {
           if (child.nodeType === Node.ELEMENT_NODE) inner += processElement(child, false);
         }
-        return inner ? '\n' + inner + '\n' : '';
+        return inner ? '\n' + inner + '\n\n' : '';
       }
 
+      // ---- Цитаты ----
       if (tag === 'blockquote') {
         let inner = '';
         for (const child of el.childNodes) {
@@ -723,11 +776,19 @@
         return '\n\n' + lines.map(l => '> ' + l).join('\n') + '\n\n';
       }
 
+      // ---- Код ----
       if (tag === 'pre') {
         let raw = (el.textContent || '').replace(/\u00a0/g, ' ');
         raw = raw.replace(/^\n+|\n+$/g, '');
         if (!raw) return '';
-        return '\n\n```\n' + raw + '\n```\n\n';
+        let lang = '';
+        const codeEl = el.querySelector('code');
+        if (codeEl) {
+          const cls = getClassName(codeEl);
+          const m = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+          if (m) lang = m[1];
+        }
+        return '\n\n```' + lang + '\n' + raw + '\n```\n\n';
       }
 
       if (tag === 'code' && el.parentElement && el.parentElement.tagName !== 'PRE') {
@@ -736,6 +797,7 @@
         return '`' + inner + '`';
       }
 
+      // ---- Ссылки ----
       if (tag === 'a') {
         let inner = '';
         for (const child of el.childNodes) {
@@ -745,9 +807,10 @@
         inner = inner.trim();
         const href = el.getAttribute('href') || '';
         if (!inner) return '';
-        return href ? inner + ' (' + href + ')' : inner;
+        return href ? '[' + inner + '](' + href + ')' : inner;
       }
 
+      // ---- Инлайн-форматирование ----
       if (tag === 'strong' || tag === 'b') {
         let inner = '';
         for (const child of el.childNodes) {
@@ -768,22 +831,32 @@
         return inner ? '*' + inner + '*' : '';
       }
 
-      // ---- Контейнеры: просто обрабатываем детей, без [DIV] ----
+      if (tag === 'del' || tag === 's') {
+        let inner = '';
+        for (const child of el.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) inner += processTextNode(child, false);
+          else if (child.nodeType === Node.ELEMENT_NODE) inner += processElement(child, false);
+        }
+        inner = inner.trim();
+        return inner ? '~~' + inner + '~~' : '';
+      }
+
+      // ---- Блочные контейнеры / обычные теги: без [DIV] и <span> ----
       let result = '';
       for (const child of el.childNodes) {
         if (child.nodeType === Node.TEXT_NODE) result += processTextNode(child, false);
         else if (child.nodeType === Node.ELEMENT_NODE) result += processElement(child, false);
       }
 
-      if (tag === 'div' || tag === 'section' || tag === 'article' ||
-          tag === 'header' || tag === 'footer' || tag === 'nav' ||
-          tag === 'aside' || tag === 'main' || tag === 'figure' ||
-          tag === 'figcaption') {
-        // Разделяем блочные контейнеры переводами строк, но без [DIV]
-        if (result.trim()) {
-          return '\n' + result.trim() + '\n';
+      if (['div', 'section', 'article', 'header', 'footer', 'nav',
+           'aside', 'main', 'figure', 'figcaption'].includes(tag)) {
+        const trimmed = result.trim();
+        if (!trimmed) return '';
+        // Если внутри были только инлайн-элементы — не добавляем лишние переводы, если уже есть \n\n
+        if (trimmed.includes('\n\n') || trimmed.startsWith('#') || trimmed.startsWith('- ') || trimmed.startsWith('![') || trimmed.startsWith('$')) {
+          return '\n\n' + trimmed + '\n\n';
         }
-        return '';
+        return '\n\n' + trimmed + '\n\n';
       }
 
       return result;
@@ -798,107 +871,70 @@
         );
         return { text: lines.join('\n'), images: [] };
       }
-      // fallback: просто текст
       const rawLines = (rootElement.textContent || '').replace(/\u00a0/g, ' ').split('\n');
       return { text: rawLines.map(l => l.replace(/\s+$/g, '')).join('\n'), images: [] };
     }
 
     let text = processElement(rootElement, false);
 
-    // Чистим:
-    // - убираем лишние пробелы в конце строк
-    // - схлопываем 3+ переводов строк в 2
-    // - убираем возможные пустые строки с одними пробелами
+    // Чистим лишние пробелы и переводы строк
     text = text
       .split('\n')
       .map(line => line.replace(/[ \t]+$/g, ''))
       .join('\n')
+      .replace(/[ \t]{2,}/g, ' ')
       .replace(/\n{3,}/g, '\n\n')
       .replace(/^\n+|\n+$/g, '')
       .trim();
 
+    // Восстанавливаем отступы в code blocks (после схлопывания пробелов выше)
+    // Поэтому лучше не делать глобальный replace(/[ \t]{2,}/g, ' ') для строк внутри ```.
+    // Переделаем аккуратнее: применим чистку только вне блоков кода.
+    text = cleanOutsideCodeBlocks(text);
+
     return { text: text, images: images };
+  }
+
+  function cleanOutsideCodeBlocks(md) {
+    const lines = md.split('\n');
+    const out = [];
+    let inFence = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      let line = lines[i];
+      const trimmed = line.trim();
+
+      if (trimmed.startsWith('```')) {
+        inFence = !inFence;
+        out.push(line.replace(/[ \t]+$/g, ''));
+        continue;
+      }
+
+      if (inFence) {
+        out.push(line.replace(/[ \t]+$/g, ''));
+        continue;
+      }
+
+      // Вне кода: убираем лишние пробелы, но сохраняем отступы списков/цитат
+      if (!trimmed.startsWith('|') && !trimmed.startsWith('>') && !trimmed.startsWith('- ') && !/^\d+\.\s/.test(trimmed)) {
+        line = line.replace(/\s+/g, ' ');
+      } else {
+        line = line.replace(/[ \t]+$/g, '');
+      }
+      out.push(line);
+    }
+
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '').trim();
   }
 
   function convertToText(element) {
     return convertToRichText(element).text;
   }
 
-  // ========== ТРАНСФОРМАЦИЯ КОДА ==========
+  // ========== ТРАНСФОРМАЦИЯ КОДА (для старого блока КОД) ==========
   function transformCode(inputText) {
-    const lines = inputText.split('\n');
-    const result = [];
-    let inImportSection = false;
-    let importLines = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-
-      if (line.startsWith('[DIV]')) {
-        const rest = line.substring(5).trim();
-        if (rest.startsWith('import')) {
-          inImportSection = true;
-          let importStmt = rest;
-          for (let j = i + 1; j < lines.length; j++) {
-            const next = lines[j].trim();
-            if (next && !next.startsWith('[DIV]')) {
-              importStmt += ' ' + next;
-              i = j;
-            } else break;
-          }
-          importLines.push(importStmt);
-        } else if (rest) {
-          if (inImportSection && importLines.length > 0) {
-            result.push(...importLines.map((l) => '        ' + l + ';'));
-            result.push('');
-            importLines = [];
-            inImportSection = false;
-          }
-          let codeLine = rest;
-          for (let j = i + 1; j < lines.length; j++) {
-            const next = lines[j].trim();
-            if (next && !next.startsWith('[DIV]')) {
-              codeLine += ' ' + next;
-              i = j;
-            } else break;
-          }
-          result.push('        ' + codeLine);
-        }
-      } else if (inImportSection && line.startsWith('import')) {
-        let importStmt = line;
-        for (let j = i + 1; j < lines.length; j++) {
-          const next = lines[j].trim();
-          if (next && !next.startsWith('[DIV]')) {
-            importStmt += ' ' + next;
-            i = j;
-          } else break;
-        }
-        importLines.push(importStmt);
-      } else {
-        if (inImportSection && importLines.length > 0) {
-          result.push(...importLines.map((l) => '        ' + l + ';'));
-          result.push('');
-          importLines = [];
-          inImportSection = false;
-        }
-        let codeLine = line;
-        for (let j = i + 1; j < lines.length; j++) {
-          const next = lines[j].trim();
-          if (next && !next.startsWith('[DIV]')) {
-            codeLine += ' ' + next;
-            i = j;
-          } else break;
-        }
-        result.push('        ' + codeLine);
-      }
-    }
-
-    if (importLines.length > 0) {
-      result.push(...importLines.map((l) => '        ' + l + ';'));
-    }
-
-    return result.join('\n');
+    // На случай если где-то остался старый формат
+    return inputText;
   }
 
   // ========== РЕЖИМ ВЫБОРА ЭЛЕМЕНТА (R / К) ==========
@@ -908,6 +944,18 @@
     if (!target || target.nodeType !== Node.ELEMENT_NODE) return null;
 
     if (isImageLikeElement(target)) return target;
+
+    // Если попали внутрь MathML/KaTeX — поднимаемся до .katex или <math>
+    if (target.closest) {
+      const katex = target.closest('.katex, .katex-display');
+      if (katex) {
+        // Для выбора картинки/текста: пусть берёт родительский абзац, если это просто math?
+        // Нет: если пользователь целится в формулу, лучше вернуть .katex (текст с $...$).
+        return katex;
+      }
+      const math = target.closest('math');
+      if (math && !math.closest('.katex')) return math;
+    }
 
     const inlineTags = ['SPAN', 'STRONG', 'EM', 'B', 'I', 'A', 'CODE', 'SMALL', 'MARK', 'SUB', 'SUP', 'BR'];
     if (inlineTags.includes(target.tagName)) {
@@ -1083,13 +1131,9 @@
     }
 
     if (tag === 'IMG') {
-      // 1) Сначала пробуем canvas (blob:, data:, CORS)
       if (el.naturalWidth > 0) {
         rasterizeImageElement(el, (res) => {
-          if (res && res.base64) {
-            callback(res);
-            return;
-          }
+          if (res && res.base64) { callback(res); return; }
           captureImgBySrc(el, callback);
         });
         return;
@@ -1098,7 +1142,6 @@
       return;
     }
 
-    // background-image
     const bgUrl = getBackgroundImageUrl(el);
     if (bgUrl) {
       const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
@@ -1202,17 +1245,8 @@
 
     const rich = convertToRichText(selectedElement);
 
-    const tag = selectedElement.tagName || 'UNKNOWN';
-    const cls = getClassName(selectedElement) || 'нет';
-    const id = selectedElement.id || 'нет';
-
-    const elementInfo =
-      `// === ВЫБРАННЫЙ ЭЛЕМЕНТ: ${tag} ===\n` +
-      `// === КЛАССЫ: ${cls} ===\n` +
-      `// === ID: ${id} ===\n\n` +
-      rich.text;
-
-    copyRichAndSend({ text: elementInfo, images: rich.images }, `элемент <${tag}>`);
+    // Отправляем ЧИСТЫЙ Markdown (без [P], <math>, // === ВЫБРАННЫЙ ЭЛЕМЕНТ ===)
+    copyRichAndSend({ text: rich.text, images: rich.images }, 'выбранный блок');
     stopElementSelection();
   }
 
