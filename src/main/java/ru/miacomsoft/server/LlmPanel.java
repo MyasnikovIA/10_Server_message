@@ -30,6 +30,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -1090,16 +1091,19 @@ public final class LlmPanel extends JPanel {
             return;
         }
 
-        for (EntryRow r : selected) {
-            r.entry.setSentToLlm(true);
-            r.updateSentState();
-        }
-        clearSelection();
-
-        sendChatRequest(
+        final List<EntryRow> selectedFinal = new ArrayList<>(selected);
+        checkImageSupportAndSend(
                 userPrompt.toString(),
                 images.isEmpty() ? null : images,
-                display.toString());
+                display.toString(),
+                includeImages -> {
+                    for (EntryRow r : selectedFinal) {
+                        if (r.entry.isImage() && !includeImages) continue;
+                        r.entry.setSentToLlm(true);
+                        r.updateSentState();
+                    }
+                    clearSelection();
+                });
     }
 
     private void sendManualChat() {
@@ -1136,14 +1140,158 @@ public final class LlmPanel extends JPanel {
 
         if (prompt.length() == 0 && images.isEmpty()) return;
 
-        chatInputArea.setText("");
-        chatPendingAttachments.clear();
-        updateChatAttachmentsUI();
-
-        sendChatRequest(
+        checkImageSupportAndSend(
                 prompt.toString(),
                 images.isEmpty() ? null : images,
-                display.toString());
+                display.toString(),
+                includeImages -> {
+                    chatInputArea.setText("");
+                    if (includeImages) {
+                        chatPendingAttachments.clear();
+                    } else {
+                        chatPendingAttachments.removeIf(att -> att.isImage);
+                    }
+                    updateChatAttachmentsUI();
+                });
+    }
+
+    // ============================================================
+    //  Проверка поддержки изображений моделью Ollama
+    // ============================================================
+
+    private void checkImageSupportAndSend(String userText,
+                                          List<String> images,
+                                          String displayText,
+                                          Consumer<Boolean> onConfirmed) {
+        if (images == null || images.isEmpty()) {
+            onConfirmed.accept(true);
+            sendChatRequest(userText, null, displayText);
+            return;
+        }
+
+        String url = server.getOllamaUrl();
+        String model = server.getOllamaModel();
+
+        OllamaClient.ModelInfo cached = OllamaClient.getCachedModelInfo(url, model);
+        if (cached != null) {
+            if (cached.img) {
+                onConfirmed.accept(true);
+                sendChatRequest(userText, images, displayText);
+            } else {
+                askUserForNonVisionModel(userText, images, displayText, cached, onConfirmed);
+            }
+            return;
+        }
+
+        // Кеша нет — запрашиваем /api/show в фоне
+        setChatRunning(true);
+        responseStatusLabel.setText("⏳ Проверка возможностей модели «" + model + "»…");
+        responseStatusLabel.setForeground(new Color(200, 120, 0));
+
+        new SwingWorker<OllamaClient.ModelInfo, Void>() {
+            @Override
+            protected OllamaClient.ModelInfo doInBackground() {
+                try {
+                    return OllamaClient.fetchModelInfo(url, model);
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+
+            @Override
+            protected void done() {
+                setChatRunning(false);
+                OllamaClient.ModelInfo info = null;
+                try { info = get(); } catch (Exception ignored) {}
+
+                if (info != null && info.img) {
+                    onConfirmed.accept(true);
+                    sendChatRequest(userText, images, displayText);
+                } else if (info != null) {
+                    askUserForNonVisionModel(userText, images, displayText, info, onConfirmed);
+                } else {
+                    askUnknownCapabilities(userText, images, displayText, onConfirmed);
+                }
+            }
+        }.execute();
+    }
+
+    private void askUserForNonVisionModel(String userText,
+                                          List<String> images,
+                                          String displayText,
+                                          OllamaClient.ModelInfo info,
+                                          Consumer<Boolean> onConfirmed) {
+        String modelName = server.getOllamaModel();
+        boolean hasText = userText != null && !userText.trim().isEmpty();
+
+        String msg = "Модель чата «" + modelName + "» не поддерживает обработку изображений.\n"
+                + "Возможности модели: [" + info.shortTags() + "].\n"
+                + "Изображений в запросе: " + images.size() + ".";
+
+        List<Object> options = new ArrayList<>();
+        if (hasText) options.add("Отправить только текст");
+        options.add("Открыть настройки Ollama");
+        options.add("Отправить всё равно");
+        options.add("Отмена");
+
+        Object defaultOption = "Открыть настройки Ollama";
+
+        int choice = JOptionPane.showOptionDialog(
+                this, msg, "Модель не для изображений",
+                JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE,
+                null, options.toArray(), defaultOption);
+
+        if (choice < 0 || choice >= options.size()) return;
+
+        String chosen = options.get(choice).toString();
+        if ("Отправить только текст".equals(chosen)) {
+            onConfirmed.accept(false);
+            sendChatRequest(userText, null, displayText);
+        } else if ("Открыть настройки Ollama".equals(chosen)) {
+            SettingsDialog dlg = new SettingsDialog(
+                    SwingUtilities.getWindowAncestor(this),
+                    server, SettingsDialog.TAB_OLLAMA);
+            dlg.setVisible(true);
+            if (dlg.isConfirmed()) onExternalSettingsChanged();
+        } else if ("Отправить всё равно".equals(chosen)) {
+            onConfirmed.accept(true);
+            sendChatRequest(userText, images, displayText);
+        }
+        // "Отмена" — ничего не делаем
+    }
+
+    private void askUnknownCapabilities(String userText,
+                                        List<String> images,
+                                        String displayText,
+                                        Consumer<Boolean> onConfirmed) {
+        String modelName = server.getOllamaModel();
+        boolean hasText = userText != null && !userText.trim().isEmpty();
+
+        List<Object> options = new ArrayList<>();
+        options.add("Отправить всё равно");
+        if (hasText) options.add("Отправить только текст");
+        options.add("Отмена");
+
+        String msg = "Не удалось определить возможности модели «" + modelName + "» "
+                + "(Ollama не ответил на /api/show).\n\n"
+                + "Изображений в запросе: " + images.size() + ".\n"
+                + "Отправить изображения всё равно?";
+
+        int choice = JOptionPane.showOptionDialog(
+                this, msg, "Проверка модели",
+                JOptionPane.DEFAULT_OPTION, JOptionPane.QUESTION_MESSAGE,
+                null, options.toArray(), options.get(0));
+
+        if (choice < 0 || choice >= options.size()) return;
+
+        String chosen = options.get(choice).toString();
+        if ("Отправить всё равно".equals(chosen)) {
+            onConfirmed.accept(true);
+            sendChatRequest(userText, images, displayText);
+        } else if ("Отправить только текст".equals(chosen)) {
+            onConfirmed.accept(false);
+            sendChatRequest(userText, null, displayText);
+        }
     }
 
     private void sendChatRequest(String userText, List<String> images, String displayText) {
@@ -1726,7 +1874,6 @@ public final class LlmPanel extends JPanel {
             top.add(actions, BorderLayout.EAST);
             add(top, BorderLayout.NORTH);
 
-            // ---- Клик по строке = выбор ----
             MouseAdapter toggle = new MouseAdapter() {
                 @Override public void mouseClicked(MouseEvent e) {
                     if (e.getButton() != MouseEvent.BUTTON1) return;
@@ -1736,7 +1883,6 @@ public final class LlmPanel extends JPanel {
             };
 
             if (entry.isImage()) {
-                // Центр: миниатюра + подпись
                 JPanel imgWrap = new JPanel(new BorderLayout(6, 4));
                 imgWrap.setOpaque(false);
                 imgWrap.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));

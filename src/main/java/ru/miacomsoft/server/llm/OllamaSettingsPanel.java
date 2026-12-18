@@ -12,8 +12,13 @@ import java.util.List;
 /**
  * Панель настроек Ollama для SettingsDialog (вкладка «Ollama»).
  *
- * Логика полностью совпадает с OllamaSettingsDialog, но без кнопок OK/Отмена —
- * применяется через applySettings() из SettingsDialog при нажатии «OK».
+ * В выпадающих списках моделей показываются теги возможностей:
+ *    qwen3-coder:30b   [txt, tools]
+ *    qwen2.5vl:7b      [txt, img]
+ *    nomic-embed-text  [emb]
+ *
+ * Пользователь может как выбрать модель из списка, так и вписать имя
+ * вручную (combo editable). В конфиг сохраняется чистое имя модели.
  */
 public final class OllamaSettingsPanel extends JPanel {
 
@@ -38,6 +43,8 @@ public final class OllamaSettingsPanel extends JPanel {
     private final JCheckBox keepAliveCheck =
             new JCheckBox("Держать модель загруженной (keep-alive)");
     private final JLabel statusLabel = new JLabel(" ");
+    private final JLabel chatCapabilitiesLabel = new JLabel(" ");
+    private final JLabel rephraseCapabilitiesLabel = new JLabel(" ");
 
     public OllamaSettingsPanel(TranscriptServer server) {
         this.server = server;
@@ -75,6 +82,7 @@ public final class OllamaSettingsPanel extends JPanel {
         initUI();
         initListeners();
         updateRephraseFieldsEnabled();
+        updateCapabilitiesLabels();
     }
 
     // ============================================================
@@ -118,6 +126,13 @@ public final class OllamaSettingsPanel extends JPanel {
         form.add(chatModelCombo, c);
         row++;
 
+        // Строка возможностей выбранной модели чата
+        c.gridx = 0; c.gridy = row++; c.gridwidth = 3;
+        c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
+        chatCapabilitiesLabel.setFont(chatCapabilitiesLabel.getFont().deriveFont(Font.PLAIN, 11f));
+        chatCapabilitiesLabel.setForeground(new Color(90, 90, 90));
+        form.add(chatCapabilitiesLabel, c);
+
         c.gridx = 0; c.gridy = row++; c.gridwidth = 3;
         c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         form.add(new JSeparator(), c);
@@ -159,6 +174,13 @@ public final class OllamaSettingsPanel extends JPanel {
         form.add(rephraseModelCombo, c);
         row++;
 
+        // Строка возможностей выбранной модели перефразирования
+        c.gridx = 0; c.gridy = row++; c.gridwidth = 3;
+        c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
+        rephraseCapabilitiesLabel.setFont(rephraseCapabilitiesLabel.getFont().deriveFont(Font.PLAIN, 11f));
+        rephraseCapabilitiesLabel.setForeground(new Color(90, 90, 90));
+        form.add(rephraseCapabilitiesLabel, c);
+
         c.gridx = 0; c.gridy = row++; c.gridwidth = 3;
         c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         form.add(new JSeparator(), c);
@@ -178,10 +200,10 @@ public final class OllamaSettingsPanel extends JPanel {
 
         c.gridx = 0; c.gridy = row++; c.gridwidth = 3;
         JLabel hint = new JLabel(
-                "<html><i>Список моделей загружается с /api/tags. "
-                        + "Можно также вписать имя модели вручную, например qwen2.5:3b. "
-                        + "Если галочка «Тот же адрес/модель» включена — используется "
-                        + "адрес/модель из блока «Чат».</i></html>");
+                "<html><i>Список моделей загружается с /api/tags; теги [txt], [img], [emb], [tools] " +
+                        "определяются по /api/show (capabilities). Можно также вписать имя модели " +
+                        "вручную, например qwen2.5:3b. Если галочка «Тот же адрес/модель» включена — " +
+                        "используется адрес/модель из блока «Чат».</i></html>");
         hint.setFont(hint.getFont().deriveFont(Font.PLAIN, 11f));
         hint.setForeground(new Color(120, 120, 120));
         form.add(hint, c);
@@ -225,11 +247,21 @@ public final class OllamaSettingsPanel extends JPanel {
 
         chatModelCombo.addActionListener(e -> {
             if (rephraseSameModelCheck.isSelected()) syncRephraseModelWithChat();
+            updateCapabilitiesLabels();
         });
         chatModelCombo.getEditor().getEditorComponent().addKeyListener(new KeyAdapter() {
             @Override
             public void keyReleased(KeyEvent e) {
                 if (rephraseSameModelCheck.isSelected()) syncRephraseModelWithChat();
+                updateCapabilitiesLabels();
+            }
+        });
+
+        rephraseModelCombo.addActionListener(e -> updateCapabilitiesLabels());
+        rephraseModelCombo.getEditor().getEditorComponent().addKeyListener(new KeyAdapter() {
+            @Override
+            public void keyReleased(KeyEvent e) {
+                updateCapabilitiesLabels();
             }
         });
     }
@@ -243,6 +275,8 @@ public final class OllamaSettingsPanel extends JPanel {
         boolean sameModel = rephraseSameModelCheck.isSelected();
         rephraseModelCombo.setEnabled(!sameModel);
         if (sameModel) syncRephraseModelWithChat();
+
+        updateCapabilitiesLabels();
     }
 
     private void syncRephraseUrlWithChat() {
@@ -271,12 +305,12 @@ public final class OllamaSettingsPanel extends JPanel {
         loadChatModelsBtn.setEnabled(false);
         loadRephraseModelsBtn.setEnabled(false);
 
-        final String current = selectedString(targetCombo);
+        final String current = selectedModelName(targetCombo);
 
-        new SwingWorker<List<String>, Void>() {
+        new SwingWorker<List<OllamaClient.ModelInfo>, Void>() {
             @Override
-            protected List<String> doInBackground() throws Exception {
-                return OllamaClient.listModels(url);
+            protected List<OllamaClient.ModelInfo> doInBackground() throws Exception {
+                return OllamaClient.listModelInfos(url);
             }
 
             @Override
@@ -285,23 +319,45 @@ public final class OllamaSettingsPanel extends JPanel {
                 updateRephraseFieldsEnabled();
 
                 try {
-                    List<String> models = get();
+                    List<OllamaClient.ModelInfo> models = get();
                     targetCombo.removeAllItems();
-                    for (String m : models) {
-                        targetCombo.addItem(m);
+
+                    int visionCount = 0;
+                    for (OllamaClient.ModelInfo info : models) {
+                        targetCombo.addItem(info.displayName());
+                        if (info.img) visionCount++;
                     }
+
+                    // Восстановить выбор: ищем строку, начинающуюся с "<current>   ["
                     if (current != null && !current.isEmpty()) {
-                        targetCombo.setSelectedItem(current);
+                        boolean restored = false;
+                        for (int i = 0; i < targetCombo.getItemCount(); i++) {
+                            String item = targetCombo.getItemAt(i);
+                            if (item == null) continue;
+                            if (item.equals(current)
+                                    || item.startsWith(current + "   [")) {
+                                targetCombo.setSelectedIndex(i);
+                                restored = true;
+                                break;
+                            }
+                        }
+                        if (!restored) {
+                            targetCombo.setSelectedItem(current);
+                        }
                     }
+
                     if (targetCombo == chatModelCombo
                             && rephraseSameModelCheck.isSelected()) {
                         syncRephraseModelWithChat();
                     }
 
+                    updateCapabilitiesLabels();
+
                     if (models.isEmpty()) {
                         setStatus("⚠ Моделей не найдено на " + url, new Color(200, 120, 0));
                     } else {
-                        setStatus("✓ Загружено моделей: " + models.size(),
+                        setStatus("✓ Загружено моделей: " + models.size()
+                                        + " (vision: " + visionCount + ")",
                                 new Color(46, 125, 50));
                     }
                 } catch (Exception ex) {
@@ -312,19 +368,66 @@ public final class OllamaSettingsPanel extends JPanel {
         }.execute();
     }
 
-    private static String selectedString(JComboBox<String> combo) {
+    // ============================================================
+    //  Возможности выбранных моделей
+    // ============================================================
+
+    private void updateCapabilitiesLabels() {
+        updateOneCapabilityLabel(chatCapabilitiesLabel, chatModelCombo,
+                "Чат", rephraseSameModelCheck.isSelected());
+        updateOneCapabilityLabel(rephraseCapabilitiesLabel, rephraseModelCombo,
+                "Перефразирование", false);
+    }
+
+    private void updateOneCapabilityLabel(JLabel label,
+                                          JComboBox<String> combo,
+                                          String role,
+                                          boolean inherited) {
+        if (label == null) return;
+
+        String name = selectedModelName(combo);
+        if (name.isEmpty()) {
+            label.setText(" ");
+            label.setForeground(new Color(90, 90, 90));
+            return;
+        }
+
+        String tags = parseTagsFromDisplay(combo);
+        if (tags == null || tags.isEmpty()) {
+            label.setText(role + ": " + name
+                    + "   (нажмите 🔄, чтобы узнать возможности)");
+            label.setForeground(new Color(90, 90, 90));
+            return;
+        }
+
+        String suffix = inherited ? " (унаследовано от чата)" : "";
+        boolean hasImg = tags.contains("img");
+
+        if (hasImg) {
+            label.setText(role + ": " + name + "   [" + tags + "]" + suffix);
+            label.setForeground(new Color(46, 125, 50));
+        } else {
+            label.setText(role + ": " + name + "   [" + tags + "]" + suffix
+                    + "  —  ⚠ без поддержки изображений");
+            label.setForeground(new Color(180, 100, 0));
+        }
+    }
+
+    private static String parseTagsFromDisplay(JComboBox<String> combo) {
         Object o = combo.getSelectedItem();
-        return o == null ? "" : o.toString().trim();
+        if (o == null) return null;
+        String s = o.toString().trim();
+        int start = s.indexOf("   [");
+        if (start < 0) return null;
+        int end = s.indexOf(']', start + 4);
+        if (end < 0) return null;
+        return s.substring(start + 4, end).trim();
     }
 
     // ============================================================
     //  Применение
     // ============================================================
 
-    /**
-     * Валидирует поля и применяет настройки к серверу.
-     * Возвращает true при успехе; при ошибке — показывает сообщение в statusLabel.
-     */
     public boolean applySettings() {
         String chatUrl = chatUrlField.getText().trim();
         if (chatUrl.isEmpty()) {
@@ -332,7 +435,7 @@ public final class OllamaSettingsPanel extends JPanel {
             return false;
         }
 
-        String chatModel = selectedString(chatModelCombo);
+        String chatModel = selectedModelName(chatModelCombo);
         if (chatModel.isEmpty()) {
             setStatus("✗ Выберите или введите модель для чата", new Color(180, 0, 0));
             return false;
@@ -346,7 +449,7 @@ public final class OllamaSettingsPanel extends JPanel {
         }
 
         boolean sameModel = rephraseSameModelCheck.isSelected();
-        String rephraseModel = sameModel ? chatModel : selectedString(rephraseModelCombo);
+        String rephraseModel = sameModel ? chatModel : selectedModelName(rephraseModelCombo);
         if (!sameModel && rephraseModel.isEmpty()) {
             setStatus("✗ Выберите или введите модель для перефразирования", new Color(180, 0, 0));
             return false;
@@ -357,8 +460,37 @@ public final class OllamaSettingsPanel extends JPanel {
                 rephraseModel, sameModel,
                 server.getOllamaSystemPrompt(), keepAliveCheck.isSelected());
 
+        // Прогреем кеш capabilities для сохранённой модели, чтобы LlmPanel
+        // смог быстро проверить поддержку img перед отправкой картинок.
+        warmupCapabilitiesAsync(chatUrl, chatModel);
+
         setStatus("✓ Настройки Ollama сохранены", new Color(46, 125, 50));
         return true;
+    }
+
+    private void warmupCapabilitiesAsync(String url, String model) {
+        if (url == null || url.isEmpty() || model == null || model.isEmpty()) return;
+        new Thread(() -> {
+            try {
+                OllamaClient.fetchModelInfo(url, model);
+            } catch (Exception ignored) {}
+        }, "ollama-capabilities-warmup").start();
+    }
+
+    /**
+     * Достаёт чистое имя модели из выбранного элемента combo:
+     *   "qwen3-coder:30b   [txt, tools]" -> "qwen3-coder:30b"
+     *   "my-manual-model"                -> "my-manual-model"
+     */
+    private static String selectedModelName(JComboBox<String> combo) {
+        Object o = combo.getSelectedItem();
+        if (o == null) return "";
+        String s = o.toString().trim();
+        int idx = s.indexOf("   [");
+        if (idx > 0) {
+            return s.substring(0, idx).trim();
+        }
+        return s;
     }
 
     private void setStatus(String text, Color color) {
