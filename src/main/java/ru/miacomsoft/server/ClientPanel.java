@@ -2,7 +2,6 @@ package ru.miacomsoft.server;
 
 import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
-import ru.miacomsoft.server.vk.VirtualKeyboardService;
 
 import javax.imageio.ImageIO;
 import javax.swing.*;
@@ -15,6 +14,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -25,7 +25,6 @@ public class ClientPanel extends JPanel {
 
     private static final int THUMB_MAX_W = 500;
     private static final int THUMB_MAX_H = 350;
-
     private static final int ATTACHED_THUMB_MAX_W = 220;
     private static final int ATTACHED_THUMB_MAX_H = 160;
 
@@ -47,9 +46,7 @@ public class ClientPanel extends JPanel {
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss");
     private String lastCopiedText = "";
 
-    // Кеш миниатюр по id записи
     private final Map<String, ImageIcon> imageThumbCache = new HashMap<>();
-    // Кеш миниатюр вложенных картинок rich-записей (ключ: entryId + "|" + imgId)
     private final Map<String, ImageIcon> attachedThumbCache = new HashMap<>();
 
     public ClientPanel(String clientName, ClientSession session, TranscriptServer server) {
@@ -107,13 +104,11 @@ public class ClientPanel extends JPanel {
         copySelectedToVkButton.setFont(new Font("Arial", Font.PLAIN, 10));
         copySelectedToVkButton.setBackground(new Color(0, 120, 200));
         copySelectedToVkButton.setForeground(Color.WHITE);
-        copySelectedToVkButton.setToolTipText("Отправить выбранные сообщения на виртуальную клавиатуру");
         copySelectedToVkButton.addActionListener(e -> sendSelectedToVk());
         buttonPanel.add(copySelectedToVkButton);
 
         speakSelectedButton = new JButton("🔊 Озвучить");
         speakSelectedButton.setFont(new Font("Arial", Font.PLAIN, 10));
-        speakSelectedButton.setToolTipText("Озвучить выбранные сообщения");
         speakSelectedButton.addActionListener(e -> speakSelected());
         buttonPanel.add(speakSelectedButton);
 
@@ -132,7 +127,6 @@ public class ClientPanel extends JPanel {
         buttonPanel.add(clearAllButton);
 
         topPanel.add(buttonPanel, BorderLayout.EAST);
-
         add(topPanel, BorderLayout.NORTH);
 
         entriesPanel = new JPanel();
@@ -144,7 +138,6 @@ public class ClientPanel extends JPanel {
         scrollPane.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
         scrollPane.getVerticalScrollBar().setUnitIncrement(16);
         scrollPane.setBorder(BorderFactory.createEmptyBorder());
-
         add(scrollPane, BorderLayout.CENTER);
 
         JPanel bottomPanel = new JPanel(new BorderLayout());
@@ -155,7 +148,6 @@ public class ClientPanel extends JPanel {
         selectionOrderLabel.setFont(new Font("Arial", Font.PLAIN, 11));
         selectionOrderLabel.setForeground(Color.GRAY);
         bottomPanel.add(selectionOrderLabel, BorderLayout.WEST);
-
         add(bottomPanel, BorderLayout.SOUTH);
     }
 
@@ -193,7 +185,6 @@ public class ClientPanel extends JPanel {
 
             statusLabel.setText("Активен | Записей: " + totalEntries +
                     (selectedCount > 0 ? " | Выбрано: " + selectedCount : ""));
-
             updateSelectionOrderDisplay();
         });
     }
@@ -206,11 +197,8 @@ public class ClientPanel extends JPanel {
         ));
 
         Color bgColor = Color.WHITE;
-        if (entry.isPartial()) {
-            bgColor = new Color(255, 255, 200);
-        } else if (entry.isSelected()) {
-            bgColor = new Color(240, 248, 255);
-        }
+        if (entry.isPartial()) bgColor = new Color(255, 255, 200);
+        else if (entry.isSelected()) bgColor = new Color(240, 248, 255);
         panel.setBackground(bgColor);
 
         JPanel leftPanel = new JPanel(new BorderLayout(5, 0));
@@ -230,22 +218,17 @@ public class ClientPanel extends JPanel {
         if (entry.isSelected()) {
             List<TranscriptEntry> selectedInOrder = session.getSelectedEntriesInOrder();
             int orderIndex = selectedInOrder.indexOf(entry);
-            if (orderIndex != -1) {
-                orderLabel.setText("#" + (orderIndex + 1));
-            }
+            if (orderIndex != -1) orderLabel.setText("#" + (orderIndex + 1));
         }
         leftPanel.add(orderLabel, BorderLayout.CENTER);
 
-        // Значок типа записи
         if (entry.isImage()) {
             JLabel imgBadge = new JLabel("🖼");
-            imgBadge.setFont(new Font("SansSerif", Font.PLAIN, 12));
             imgBadge.setForeground(new Color(0, 100, 200));
             imgBadge.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 4));
             leftPanel.add(imgBadge, BorderLayout.EAST);
         } else if (entry.hasAttachedImages()) {
             JLabel richBadge = new JLabel("🖼×" + entry.getAttachedImages().size());
-            richBadge.setFont(new Font("SansSerif", Font.PLAIN, 11));
             richBadge.setForeground(new Color(0, 100, 200));
             richBadge.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 4));
             leftPanel.add(richBadge, BorderLayout.EAST);
@@ -261,22 +244,17 @@ public class ClientPanel extends JPanel {
         leftWrapper.add(leftPanel, BorderLayout.WEST);
         leftWrapper.add(timeLabel, BorderLayout.CENTER);
 
-        // ---- Мини-кнопки ----
         JPanel actionsPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 2, 0));
         actionsPanel.setBackground(panel.getBackground());
 
         JButton copyBtn = new JButton("📋");
-        copyBtn.setToolTipText("Копировать текст записи");
+        copyBtn.setToolTipText("Копировать (картинка — как файл; текст — с ссылками)");
         copyBtn.setFont(new Font("SansSerif", Font.PLAIN, 11));
         copyBtn.setFocusPainted(false);
         copyBtn.setContentAreaFilled(false);
         copyBtn.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
         copyBtn.setForeground(new Color(80, 80, 80));
-        copyBtn.addActionListener(e -> {
-            copyToClipboard(entry.getText());
-            lastCopiedText = entry.getText();
-            statusLabel.setText("Активен | ✅ Запись скопирована");
-        });
+        copyBtn.addActionListener(e -> copyEntryToClipboard(entry));
         actionsPanel.add(copyBtn);
 
         JButton vkBtn = new JButton("📤");
@@ -317,7 +295,6 @@ public class ClientPanel extends JPanel {
         topPanel.add(actionsPanel, BorderLayout.EAST);
         panel.add(topPanel, BorderLayout.NORTH);
 
-        // ---- Центр: текст / изображение / rich ----
         if (entry.isImage()) {
             panel.add(createImagePreview(entry, panel.getBackground()), BorderLayout.CENTER);
         } else if (entry.hasAttachedImages()) {
@@ -330,37 +307,27 @@ public class ClientPanel extends JPanel {
             textArea.setEditable(false);
             textArea.setBackground(panel.getBackground());
 
-            if (entry.isPartial()) {
-                textArea.setForeground(new Color(150, 100, 0));
-            } else if (entry.isSelected()) {
-                textArea.setForeground(new Color(0, 0, 150));
-            } else {
-                textArea.setForeground(Color.BLACK);
-            }
+            if (entry.isPartial()) textArea.setForeground(new Color(150, 100, 0));
+            else if (entry.isSelected()) textArea.setForeground(new Color(0, 0, 150));
+            else textArea.setForeground(Color.BLACK);
 
             textArea.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
 
             MouseAdapter selectionAdapter = new MouseAdapter() {
-                @Override
-                public void mouseClicked(MouseEvent e) {
-                    toggleEntrySelection(entry);
-                }
+                @Override public void mouseClicked(MouseEvent e) { toggleEntrySelection(entry); }
             };
-
             textArea.addMouseListener(selectionAdapter);
             panel.addMouseListener(selectionAdapter);
 
             int height = Math.min(200, Math.max(40, textArea.getPreferredSize().height + 10));
             textArea.setPreferredSize(new Dimension(0, height));
-
             panel.add(textArea, BorderLayout.CENTER);
         }
 
         if (entry.isPartial()) {
             panel.setBorder(BorderFactory.createCompoundBorder(
                     BorderFactory.createMatteBorder(0, 4, 1, 0, new Color(255, 140, 0)),
-                    BorderFactory.createEmptyBorder(5, 10, 5, 10)
-            ));
+                    BorderFactory.createEmptyBorder(5, 10, 5, 10)));
             JLabel partialLabel = new JLabel("⏳ В процессе...");
             partialLabel.setFont(new Font("Arial", Font.ITALIC, 10));
             partialLabel.setForeground(new Color(255, 140, 0));
@@ -370,10 +337,6 @@ public class ClientPanel extends JPanel {
 
         return panel;
     }
-
-    // ============================================================
-    //  Превью одиночного изображения
-    // ============================================================
 
     private JComponent createImagePreview(TranscriptEntry entry, Color bg) {
         JPanel wrapper = new JPanel(new BorderLayout(5, 5));
@@ -390,10 +353,7 @@ public class ClientPanel extends JPanel {
             wrapper.add(picLabel, BorderLayout.CENTER);
 
             MouseAdapter selectionAdapter = new MouseAdapter() {
-                @Override
-                public void mouseClicked(MouseEvent e) {
-                    toggleEntrySelection(entry);
-                }
+                @Override public void mouseClicked(MouseEvent e) { toggleEntrySelection(entry); }
             };
             picLabel.addMouseListener(selectionAdapter);
         } else {
@@ -401,12 +361,8 @@ public class ClientPanel extends JPanel {
             errLabel.setForeground(Color.GRAY);
             errLabel.setFont(new Font("Arial", Font.ITALIC, 12));
             wrapper.add(errLabel, BorderLayout.CENTER);
-
             MouseAdapter selectionAdapter = new MouseAdapter() {
-                @Override
-                public void mouseClicked(MouseEvent e) {
-                    toggleEntrySelection(entry);
-                }
+                @Override public void mouseClicked(MouseEvent e) { toggleEntrySelection(entry); }
             };
             errLabel.addMouseListener(selectionAdapter);
         }
@@ -421,36 +377,23 @@ public class ClientPanel extends JPanel {
         infoLabel.setForeground(Color.GRAY);
         infoLabel.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
         wrapper.add(infoLabel, BorderLayout.SOUTH);
-
         return wrapper;
     }
-
-    // ============================================================
-    //  Превью rich-записи (текст + вложенные картинки)
-    // ============================================================
 
     private JComponent createRichPreview(TranscriptEntry entry, Color bg) {
         JPanel wrapper = new JPanel(new BorderLayout(5, 6));
         wrapper.setBackground(bg);
         wrapper.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
 
-        // Текст (сохраняем структуру: переводы строк, отступы, плейсхолдеры)
         JTextArea textArea = new JTextArea(entry.getText());
         textArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
         textArea.setLineWrap(true);
         textArea.setWrapStyleWord(true);
         textArea.setEditable(false);
         textArea.setBackground(bg);
-
-        if (entry.isSelected()) {
-            textArea.setForeground(new Color(0, 0, 150));
-        } else {
-            textArea.setForeground(Color.BLACK);
-        }
-
+        textArea.setForeground(entry.isSelected() ? new Color(0, 0, 150) : Color.BLACK);
         textArea.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
 
-        // Ограничиваем высоту текстовой области (многострочный блок)
         int textLen = entry.getText() == null ? 0 : entry.getText().length();
         int approxRows = Math.max(3, Math.min(18, entry.getText().split("\n").length + textLen / 90));
         textArea.setRows(approxRows);
@@ -461,14 +404,12 @@ public class ClientPanel extends JPanel {
         textScroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
         wrapper.add(textScroll, BorderLayout.CENTER);
 
-        // Миниатюры вложенных картинок
         JPanel thumbsPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 6));
         thumbsPanel.setBackground(bg);
-
         for (TranscriptEntry.AttachedImage img : entry.getAttachedImages()) {
             ImageIcon thumb = getAttachedThumbnail(entry, img);
             if (thumb != null) {
-                JPanel cell = new JPanel(new BorderLayout(0, 2));
+                JPanel cell = new JPanel(new BorderLayout(2, 2));
                 cell.setBackground(bg);
 
                 JLabel picLabel = new JLabel(thumb);
@@ -477,82 +418,89 @@ public class ClientPanel extends JPanel {
                 picLabel.setBackground(Color.WHITE);
                 picLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
                 picLabel.setToolTipText(img.getId()
-                        + (img.getAlt().isEmpty() ? "" : " — " + img.getAlt())
-                        + (img.getWidth() > 0 ? " (" + img.getWidth() + "×" + img.getHeight() + ")" : ""));
+                        + (img.getAlt().isEmpty() ? "" : " — " + img.getAlt()));
                 cell.add(picLabel, BorderLayout.CENTER);
 
+                JPanel bottom = new JPanel(new BorderLayout(2, 0));
+                bottom.setBackground(bg);
+
+                String fileName = (img.getPath() != null && !img.getPath().isEmpty())
+                        ? new File(img.getPath()).getName()
+                        : img.getId();
                 String caption = img.getId()
                         + (img.getWidth() > 0 ? " · " + img.getWidth() + "×" + img.getHeight() : "");
                 JLabel cap = new JLabel(caption);
                 cap.setFont(new Font("SansSerif", Font.PLAIN, 10));
                 cap.setForeground(Color.GRAY);
-                cell.add(cap, BorderLayout.SOUTH);
+                cap.setToolTipText(fileName);
+                bottom.add(cap, BorderLayout.CENTER);
 
+                JButton copyImgBtn = new JButton("📋");
+                copyImgBtn.setToolTipText("Копировать файл: " + fileName);
+                copyImgBtn.setFont(new Font("SansSerif", Font.PLAIN, 10));
+                copyImgBtn.setFocusPainted(false);
+                copyImgBtn.setContentAreaFilled(false);
+                copyImgBtn.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
+                copyImgBtn.setMargin(new Insets(0, 2, 0, 2));
+                copyImgBtn.addActionListener(ev -> copyAttachedImageFile(img));
+                bottom.add(copyImgBtn, BorderLayout.EAST);
+
+                cell.add(bottom, BorderLayout.SOUTH);
                 thumbsPanel.add(cell);
             }
         }
+        if (thumbsPanel.getComponentCount() > 0) wrapper.add(thumbsPanel, BorderLayout.SOUTH);
 
-        if (thumbsPanel.getComponentCount() > 0) {
-            wrapper.add(thumbsPanel, BorderLayout.SOUTH);
-        }
-
-        // Клик по тексту или миниатюре — выбор
         MouseAdapter selectionAdapter = new MouseAdapter() {
-            @Override
-            public void mouseClicked(MouseEvent e) {
-                toggleEntrySelection(entry);
-            }
+            @Override public void mouseClicked(MouseEvent e) { toggleEntrySelection(entry); }
         };
         textArea.addMouseListener(selectionAdapter);
         for (Component comp : thumbsPanel.getComponents()) {
             comp.addMouseListener(selectionAdapter);
             if (comp instanceof JPanel) {
                 for (Component inner : ((JPanel) comp).getComponents()) {
-                    inner.addMouseListener(selectionAdapter);
+                    if (inner instanceof JLabel) {
+                        inner.addMouseListener(selectionAdapter);
+                    }
                 }
             }
         }
-
         return wrapper;
     }
 
-    private ImageIcon getAttachedThumbnail(TranscriptEntry entry,
-                                           TranscriptEntry.AttachedImage img) {
+    private void copyAttachedImageFile(TranscriptEntry.AttachedImage img) {
+        if (img == null) return;
+        File file = null;
+        if (img.getPath() != null && !img.getPath().isEmpty()) {
+            File f = new File(img.getPath());
+            if (f.exists() && f.isFile()) file = f;
+        }
+        String fallbackName = null;
+        if (file == null && img.getPath() != null && !img.getPath().isEmpty()) {
+            fallbackName = new File(img.getPath()).getName();
+        }
+        ClipboardUtils.copyFile(file, img.getAlt(), fallbackName);
+        String name = file != null ? file.getName() : fallbackName;
+        statusLabel.setText("Активен | 📋 Файл скопирован: " + (name == null ? "?" : name));
+    }
+
+    private ImageIcon getAttachedThumbnail(TranscriptEntry entry, TranscriptEntry.AttachedImage img) {
         String key = entry.getId() + "|" + img.getId();
-        if (attachedThumbCache.containsKey(key)) {
-            return attachedThumbCache.get(key);
-        }
-
+        if (attachedThumbCache.containsKey(key)) return attachedThumbCache.get(key);
         Image image = loadAttachedImage(img);
-        if (image == null) {
-            attachedThumbCache.put(key, null);
-            return null;
-        }
-
-        int w = image.getWidth(null);
-        int h = image.getHeight(null);
-        if (w <= 0 || h <= 0) {
-            attachedThumbCache.put(key, null);
-            return null;
-        }
-
-        double scale = Math.min(
-                (double) ATTACHED_THUMB_MAX_W / w,
-                (double) ATTACHED_THUMB_MAX_H / h);
+        if (image == null) { attachedThumbCache.put(key, null); return null; }
+        int w = image.getWidth(null), h = image.getHeight(null);
+        if (w <= 0 || h <= 0) { attachedThumbCache.put(key, null); return null; }
+        double scale = Math.min((double) ATTACHED_THUMB_MAX_W / w, (double) ATTACHED_THUMB_MAX_H / h);
         if (scale > 1.0) scale = 1.0;
-
         int dw = Math.max(1, (int) Math.round(w * scale));
         int dh = Math.max(1, (int) Math.round(h * scale));
-
         BufferedImage scaled = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = scaled.createGraphics();
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-        g.setRenderingHint(RenderingHints.KEY_RENDERING,
-                RenderingHints.VALUE_RENDER_QUALITY);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
         g.drawImage(image, 0, 0, dw, dh, null);
         g.dispose();
-
         ImageIcon icon = new ImageIcon(scaled);
         attachedThumbCache.put(key, icon);
         return icon;
@@ -562,61 +510,35 @@ public class ClientPanel extends JPanel {
         try {
             if (img.getPath() != null && !img.getPath().isEmpty()) {
                 File f = new File(img.getPath());
-                if (f.exists() && f.isFile()) {
-                    return ImageIO.read(f);
-                }
+                if (f.exists() && f.isFile()) return ImageIO.read(f);
             }
             if (img.getBase64() != null && !img.getBase64().isEmpty()) {
                 byte[] bytes = Base64.getDecoder().decode(img.getBase64());
                 return ImageIO.read(new ByteArrayInputStream(bytes));
             }
         } catch (Exception e) {
-            System.err.println("Ошибка загрузки вложенной картинки " + img.getId()
-                    + ": " + e.getMessage());
+            System.err.println("Ошибка загрузки вложенной картинки " + img.getId() + ": " + e.getMessage());
         }
         return null;
     }
 
-    // ============================================================
-    //  Превью одиночного изображения (кеш)
-    // ============================================================
-
     private ImageIcon getImageThumbnail(TranscriptEntry entry) {
         String id = entry.getId();
-        if (imageThumbCache.containsKey(id)) {
-            return imageThumbCache.get(id);
-        }
-
+        if (imageThumbCache.containsKey(id)) return imageThumbCache.get(id);
         Image img = loadImage(entry);
-        if (img == null) {
-            imageThumbCache.put(id, null);
-            return null;
-        }
-
-        int w = img.getWidth(null);
-        int h = img.getHeight(null);
-        if (w <= 0 || h <= 0) {
-            imageThumbCache.put(id, null);
-            return null;
-        }
-
-        double scale = Math.min(
-                (double) THUMB_MAX_W / w,
-                (double) THUMB_MAX_H / h);
+        if (img == null) { imageThumbCache.put(id, null); return null; }
+        int w = img.getWidth(null), h = img.getHeight(null);
+        if (w <= 0 || h <= 0) { imageThumbCache.put(id, null); return null; }
+        double scale = Math.min((double) THUMB_MAX_W / w, (double) THUMB_MAX_H / h);
         if (scale > 1.0) scale = 1.0;
-
         int dw = Math.max(1, (int) Math.round(w * scale));
         int dh = Math.max(1, (int) Math.round(h * scale));
-
         BufferedImage scaled = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = scaled.createGraphics();
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-        g.setRenderingHint(RenderingHints.KEY_RENDERING,
-                RenderingHints.VALUE_RENDER_QUALITY);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
         g.drawImage(img, 0, 0, dw, dh, null);
         g.dispose();
-
         ImageIcon icon = new ImageIcon(scaled);
         imageThumbCache.put(id, icon);
         return icon;
@@ -626,24 +548,41 @@ public class ClientPanel extends JPanel {
         try {
             if (entry.getImagePath() != null && !entry.getImagePath().isEmpty()) {
                 File f = new File(entry.getImagePath());
-                if (f.exists() && f.isFile()) {
-                    return ImageIO.read(f);
-                }
+                if (f.exists() && f.isFile()) return ImageIO.read(f);
             }
             if (entry.getImageBase64() != null && !entry.getImageBase64().isEmpty()) {
                 byte[] bytes = Base64.getDecoder().decode(entry.getImageBase64());
                 return ImageIO.read(new ByteArrayInputStream(bytes));
             }
         } catch (Exception e) {
-            System.err.println("Ошибка загрузки изображения (entry=" + entry.getId() + "): "
-                    + e.getMessage());
+            System.err.println("Ошибка загрузки изображения (entry=" + entry.getId() + "): " + e.getMessage());
         }
         return null;
     }
 
-    // ============================================================
-    //  Выбор / копирование
-    // ============================================================
+    private static void collectImageFiles(TranscriptEntry e, List<File> out) {
+        if (e == null) return;
+        if (e.isImage() && e.getImagePath() != null && !e.getImagePath().isEmpty()) {
+            File f = new File(e.getImagePath());
+            if (f.exists() && f.isFile()) out.add(f);
+        }
+        if (e.hasAttachedImages()) {
+            for (TranscriptEntry.AttachedImage img : e.getAttachedImages()) {
+                if (img != null && img.getPath() != null && !img.getPath().isEmpty()) {
+                    File f = new File(img.getPath());
+                    if (f.exists() && f.isFile()) out.add(f);
+                }
+            }
+        }
+    }
+
+    private void copyEntryToClipboard(TranscriptEntry entry) {
+        List<File> files = new ArrayList<>();
+        collectImageFiles(entry, files);
+        ClipboardUtils.copy(entry.getText(), files);
+        lastCopiedText = entry.getText();
+        statusLabel.setText("Активен | ✅ Запись скопирована");
+    }
 
     private void toggleEntrySelection(TranscriptEntry entry) {
         session.toggleEntrySelection(entry);
@@ -652,16 +591,26 @@ public class ClientPanel extends JPanel {
     }
 
     private void copySelectedToClipboard() {
-        String text = session.getSelectedTextWithPrefix(clientName);
+        List<TranscriptEntry> selected = session.getSelectedEntriesInOrder();
+        if (selected.isEmpty()) return;
+
+        StringBuilder sb = new StringBuilder();
+        List<File> files = new ArrayList<>();
+        int count = 0;
+        for (TranscriptEntry entry : selected) {
+            if (count > 0) sb.append("\n\n");
+            sb.append("[").append(clientName).append("]: ").append(entry.getText());
+            collectImageFiles(entry, files);
+            count++;
+        }
+        String text = sb.toString();
 
         if (!text.isEmpty() && !text.equals(lastCopiedText)) {
-            copyToClipboard(text);
+            ClipboardUtils.copy(text, files);
             lastCopiedText = text;
-
-            int count = session.getSelectedEntriesInOrder().size();
+            int selCount = selected.size();
             statusLabel.setText("Активен | Записей: " + session.getEntries().size() +
-                    " | Выбрано: " + count + " | ✅ Буфер обновлен");
-
+                    " | Выбрано: " + selCount + " | ✅ Буфер обновлен");
             Timer timer = new Timer(2000, e -> refresh());
             timer.setRepeats(false);
             timer.start();
@@ -693,12 +642,8 @@ public class ClientPanel extends JPanel {
     private void selectAllEntries(boolean selected) {
         session.selectAllEntries(selected);
         refresh();
-
-        if (selected) {
-            copySelectedToClipboard();
-        } else {
-            lastCopiedText = "";
-        }
+        if (selected) copySelectedToClipboard();
+        else lastCopiedText = "";
     }
 
     private void copySelectedEntries() {
@@ -710,13 +655,17 @@ public class ClientPanel extends JPanel {
             return;
         }
 
-        copyToClipboard(text);
+        List<TranscriptEntry> selected = session.getSelectedEntriesInOrder();
+        List<File> files = new ArrayList<>();
+        for (TranscriptEntry entry : selected) {
+            collectImageFiles(entry, files);
+        }
+
+        ClipboardUtils.copy(text, files);
         lastCopiedText = text;
-        long count = session.getEntries().stream()
-                .filter(TranscriptEntry::isSelected)
-                .count();
+        long count = selected.size();
         JOptionPane.showMessageDialog(this,
-                "Скопировано " + count + " записей в порядке выбора",
+                "Скопировано " + count + " записей в порядке выбора (файлов: " + files.size() + ")",
                 "Успех", JOptionPane.INFORMATION_MESSAGE);
     }
 
@@ -742,8 +691,7 @@ public class ClientPanel extends JPanel {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < selected.size(); i++) {
             if (i > 0) sb.append("\n\n");
-            TranscriptEntry e = selected.get(i);
-            sb.append(e.getText());
+            sb.append(selected.get(i).getText());
         }
         speakText(sb.toString());
     }
@@ -773,7 +721,6 @@ public class ClientPanel extends JPanel {
                 session.removeEntry(entry);
                 imageThumbCache.remove(entry.getId());
             }
-
             lastCopiedText = "";
             refresh();
         }
@@ -795,7 +742,6 @@ public class ClientPanel extends JPanel {
             imageThumbCache.clear();
             attachedThumbCache.clear();
             refresh();
-
             statusLabel.setText("Активен | ✅ История очищена");
             Timer timer = new Timer(2000, e -> refresh());
             timer.setRepeats(false);
@@ -811,8 +757,6 @@ public class ClientPanel extends JPanel {
                 return;
             }
 
-            // Rich-запись: если есть partial — заменяем как final;
-            // иначе просто добавляем (это структурированный фрагмент).
             boolean wasPartialSelected = false;
             TranscriptEntry partialEntry = session.getCurrentPartialEntry();
 
@@ -820,13 +764,11 @@ public class ClientPanel extends JPanel {
                 int index = session.getEntries().indexOf(partialEntry);
                 if (index != -1) {
                     wasPartialSelected = partialEntry.isSelected();
-
                     if (wasPartialSelected) {
                         finalEntry.setSelected(true);
                         session.getSelectedEntriesInOrder().remove(partialEntry);
                         session.getSelectedEntriesInOrder().add(finalEntry);
                     }
-
                     session.getEntries().set(index, finalEntry);
                     session.setCurrentPartialEntry(null);
                     partialLabel.setText("");
@@ -840,17 +782,13 @@ public class ClientPanel extends JPanel {
             }
 
             refresh();
-
-            if (wasPartialSelected) {
-                copySelectedToClipboard();
-            }
+            if (wasPartialSelected) copySelectedToClipboard();
         });
     }
 
     public void updatePartialText(String text) {
         SwingUtilities.invokeLater(() -> {
             boolean wasPartialSelected = false;
-
             if (session.getCurrentPartialEntry() == null) {
                 String timestamp = LocalDateTime.now().format(TIME_FORMATTER);
                 TranscriptEntry partialEntry = new TranscriptEntry(text, timestamp, true);
@@ -864,10 +802,7 @@ public class ClientPanel extends JPanel {
             partialLabel.setText("⏳ Распознается: " +
                     (text.length() > 30 ? text.substring(0, 30) + "..." : text));
             refresh();
-
-            if (wasPartialSelected) {
-                copySelectedToClipboard();
-            }
+            if (wasPartialSelected) copySelectedToClipboard();
         });
     }
 
@@ -875,10 +810,6 @@ public class ClientPanel extends JPanel {
         StringSelection selection = new StringSelection(text);
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(selection, null);
     }
-
-    // ============================================================
-    //  Виртуальная клавиатура / озвучка
-    // ============================================================
 
     private void sendEntryToVk(TranscriptEntry entry) {
         if (entry == null || entry.getText() == null || entry.getText().isEmpty()) return;
@@ -888,38 +819,27 @@ public class ClientPanel extends JPanel {
 
     private void sendTextToVk(String text) {
         if (text == null || text.trim().isEmpty()) return;
-
         TranscriptServer.VkSendStatus status =
                 server.sendTextToVk(text, SwingUtilities.getWindowAncestor(this));
-
         switch (status) {
             case OK:
                 statusLabel.setText("Активен | 📤 Отправлено на ВК");
                 break;
-
             case CONFIG_INVALID: {
-                String msg;
-                if ("COM".equalsIgnoreCase(server.getVkTransportType())) {
-                    msg = "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
-                } else {
-                    msg = "WiFi (IP/порт) не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
-                }
-                JOptionPane.showMessageDialog(this,
-                        msg, "Настройки ВК", JOptionPane.WARNING_MESSAGE);
-
+                String msg = "COM".equalsIgnoreCase(server.getVkTransportType())
+                        ? "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура»."
+                        : "WiFi (IP/порт) не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                JOptionPane.showMessageDialog(this, msg, "Настройки ВК", JOptionPane.WARNING_MESSAGE);
                 SettingsDialog dlg = new SettingsDialog(
-                        SwingUtilities.getWindowAncestor(this),
-                        server, SettingsDialog.TAB_VK);
+                        SwingUtilities.getWindowAncestor(this), server, SettingsDialog.TAB_VK);
                 dlg.setVisible(true);
                 break;
             }
-
             case NO_SERVICE:
                 JOptionPane.showMessageDialog(this,
                         "Сервис виртуальной клавиатуры не инициализирован",
                         "Ошибка", JOptionPane.ERROR_MESSAGE);
                 break;
-
             case EMPTY_TEXT:
             default:
                 break;

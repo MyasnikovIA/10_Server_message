@@ -69,7 +69,7 @@ public final class LlmPanel extends JPanel {
     private JButton clearRecognizedBtn;
     private JButton deleteSelectedBtn;
     private JButton sendBtn;
-    private JButton copyRequestBtn; // NEW
+    private JButton copyRequestBtn;
     private JButton sendSelectedToVkBtn;
     private JButton speakSelectedBtn;
     private JButton stopBtn;
@@ -267,7 +267,6 @@ public final class LlmPanel extends JPanel {
         sendBtn.addActionListener(e -> sendSelectedToLlm());
         btnPanel.add(sendBtn);
 
-        // NEW: кнопка подготовки запроса (промпт + выбранные сообщения) в буфер обмена
         copyRequestBtn = new JButton("📋 Копировать запрос (с промптом)");
         copyRequestBtn.setToolTipText(
                 "Собрать основной промпт + выбранные сообщения в буфер обмена (без отправки в LLM)");
@@ -614,23 +613,65 @@ public final class LlmPanel extends JPanel {
     private void copySelectedInOrder(EntryRow fallbackRow) {
         List<EntryRow> list = new ArrayList<>(selectionOrder);
         list.removeIf(r -> r == null || !entryRows.contains(r));
+
         StringBuilder sb = new StringBuilder();
+        List<File> files = new ArrayList<>();
+
         if (list.isEmpty()) {
-            if (fallbackRow != null) sb.append(fallbackRow.entry.getText());
+            if (fallbackRow != null) {
+                sb.append(fallbackRow.entry.getText());
+                collectImageFiles(fallbackRow.entry, files);
+            }
         } else {
             for (int i = 0; i < list.size(); i++) {
                 if (i > 0) sb.append("\n\n");
-                sb.append(list.get(i).entry.getText());
+                TranscriptEntry e = list.get(i).entry;
+                sb.append(e.getText());
+                collectImageFiles(e, files);
             }
         }
         if (sb.length() == 0) return;
-        Toolkit.getDefaultToolkit().getSystemClipboard()
-                .setContents(new StringSelection(sb.toString()), null);
+
+        ClipboardUtils.copy(sb.toString(), files);
+        responseStatusLabel.setText(
+                "📋 Скопировано (" + sb.length() + " симв., файлов: " + files.size() + ")");
+        responseStatusLabel.setForeground(new Color(46, 125, 50));
     }
 
-    // ============================================================
-    //  НОВАЯ КНОПКА: собрать промпт + выбранные сообщения → буфер
-    // ============================================================
+    private static void collectImageFiles(TranscriptEntry e, List<File> out) {
+        if (e == null) return;
+        if (e.isImage() && e.getImagePath() != null && !e.getImagePath().isEmpty()) {
+            File f = new File(e.getImagePath());
+            if (f.exists() && f.isFile()) out.add(f);
+        }
+        if (e.hasAttachedImages()) {
+            for (TranscriptEntry.AttachedImage img : e.getAttachedImages()) {
+                if (img != null && img.getPath() != null && !img.getPath().isEmpty()) {
+                    File f = new File(img.getPath());
+                    if (f.exists() && f.isFile()) out.add(f);
+                }
+            }
+        }
+    }
+
+    private void copyAttachedImageFile(TranscriptEntry.AttachedImage img) {
+        if (img == null) return;
+        File file = null;
+        if (img.getPath() != null && !img.getPath().isEmpty()) {
+            File f = new File(img.getPath());
+            if (f.exists() && f.isFile()) file = f;
+        }
+        String fallbackName = null;
+        if (file == null && img.getPath() != null && !img.getPath().isEmpty()) {
+            fallbackName = new File(img.getPath()).getName();
+        }
+        ClipboardUtils.copyFile(file, img.getAlt(), fallbackName);
+        String name = file != null ? file.getName() : fallbackName;
+        if (responseStatusLabel != null) {
+            responseStatusLabel.setText("📋 Файл скопирован: " + (name == null ? "?" : name));
+            responseStatusLabel.setForeground(new Color(46, 125, 50));
+        }
+    }
 
     private void copySelectedWithPromptToClipboard() {
         List<EntryRow> selected = new ArrayList<>();
@@ -647,7 +688,6 @@ public final class LlmPanel extends JPanel {
             return;
         }
 
-        // Собираем промпт так же, как sendChatRequest()
         StringBuilder promptBuf = new StringBuilder();
         String base = server.getOllamaSystemPrompt();
         if (base != null && !base.trim().isEmpty()) {
@@ -659,14 +699,15 @@ public final class LlmPanel extends JPanel {
             promptBuf.append(extra);
         }
 
-        // Собираем выбранные сообщения в порядке выбора
         StringBuilder entriesBuf = new StringBuilder();
+        List<File> files = new ArrayList<>();
         for (int i = 0; i < selected.size(); i++) {
             if (i > 0) entriesBuf.append("\n\n");
-            entriesBuf.append(selected.get(i).entry.getText());
+            TranscriptEntry e = selected.get(i).entry;
+            entriesBuf.append(e.getText());
+            collectImageFiles(e, files);
         }
 
-        // Итоговый текст: промпт + сообщения
         StringBuilder result = new StringBuilder();
         if (promptBuf.length() > 0) {
             result.append(promptBuf).append("\n\n");
@@ -681,11 +722,11 @@ public final class LlmPanel extends JPanel {
             return;
         }
 
-        copyText(finalText);
+        ClipboardUtils.copy(finalText, files);
 
         responseStatusLabel.setText(
                 "📋 Запрос скопирован в буфер (" + finalText.length() + " симв., " +
-                        selected.size() + " сообщ.)");
+                        selected.size() + " сообщ., файлов: " + files.size() + ")");
         responseStatusLabel.setForeground(new Color(46, 125, 50));
     }
 
@@ -1004,12 +1045,14 @@ public final class LlmPanel extends JPanel {
         for (EntryRow r : selected) {
             TranscriptEntry e = r.entry;
             if (e.isImage()) {
+                if (userPrompt.length() > 0) userPrompt.append("\n\n");
+                userPrompt.append(e.getText());
+                if (display.length() > 0) display.append("\n\n");
+                display.append(e.getText());
                 if (e.getImageBase64() != null && !e.getImageBase64().isEmpty()) {
                     images.add(e.getImageBase64());
                     imagesCount++;
                 }
-                if (display.length() > 0) display.append("\n");
-                display.append(e.getText());
             } else if (e.hasAttachedImages()) {
                 if (userPrompt.length() > 0) {
                     userPrompt.append("\n\n");
@@ -1330,7 +1373,7 @@ public final class LlmPanel extends JPanel {
     private void setChatRunning(boolean running) {
         chatStreaming = running;
         sendBtn.setEnabled(!running);
-        copyRequestBtn.setEnabled(!running); // NEW
+        copyRequestBtn.setEnabled(!running);
         sendSelectedToVkBtn.setEnabled(!running);
         speakSelectedBtn.setEnabled(!running);
         chatSendBtn.setEnabled(!running);
@@ -1671,6 +1714,7 @@ public final class LlmPanel extends JPanel {
             actions.setOpaque(false);
 
             copyBtn = new JButton("📋");
+            copyBtn.setToolTipText("Копировать (картинка — как файл; текст — с ссылками)");
             copyBtn.setFocusPainted(false);
             copyBtn.setContentAreaFilled(false);
             copyBtn.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
@@ -1769,19 +1813,41 @@ public final class LlmPanel extends JPanel {
                     if (isTinyAttachedImage(img)) continue;
                     ImageIcon thumb = getAttachedThumbnail(entry, img);
                     if (thumb == null) continue;
-                    JPanel cell = new JPanel(new BorderLayout(0, 2));
+
+                    JPanel cell = new JPanel(new BorderLayout(2, 2));
                     cell.setOpaque(false);
+
                     JLabel picLabel = new JLabel(thumb);
                     picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
                     picLabel.addMouseListener(toggle);
                     cell.add(picLabel, BorderLayout.CENTER);
+
+                    JPanel bottom = new JPanel(new BorderLayout(2, 0));
+                    bottom.setOpaque(false);
+
+                    String fileName = (img.getPath() != null && !img.getPath().isEmpty())
+                            ? new File(img.getPath()).getName()
+                            : img.getId();
                     String capStr = img.getId()
                             + (img.getWidth() > 0 ? " · " + img.getWidth() + "×" + img.getHeight() : "");
                     JLabel cap = new JLabel(capStr);
                     cap.setFont(new Font("SansSerif", Font.PLAIN, 10));
                     cap.setForeground(Color.GRAY);
+                    cap.setToolTipText(fileName);
                     cap.addMouseListener(toggle);
-                    cell.add(cap, BorderLayout.SOUTH);
+                    bottom.add(cap, BorderLayout.CENTER);
+
+                    JButton copyImgBtn = new JButton("📋");
+                    copyImgBtn.setToolTipText("Копировать файл: " + fileName);
+                    copyImgBtn.setFont(new Font("SansSerif", Font.PLAIN, 10));
+                    copyImgBtn.setFocusPainted(false);
+                    copyImgBtn.setContentAreaFilled(false);
+                    copyImgBtn.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
+                    copyImgBtn.setMargin(new Insets(0, 2, 0, 2));
+                    copyImgBtn.addActionListener(ev -> copyAttachedImageFile(img));
+                    bottom.add(copyImgBtn, BorderLayout.EAST);
+
+                    cell.add(bottom, BorderLayout.SOUTH);
                     thumbsPanel.add(cell);
                 }
                 if (thumbsPanel.getComponentCount() > 0) {

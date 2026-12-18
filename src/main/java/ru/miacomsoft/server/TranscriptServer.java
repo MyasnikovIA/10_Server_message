@@ -99,7 +99,6 @@ public class TranscriptServer {
     private final List<FinalEntryListener> finalEntryListeners = new CopyOnWriteArrayList<>();
 
     public TranscriptServer() {
-        // При старте удаляем файлы картинок от предыдущей сессии
         cleanImagesDirectoryOnStartup();
 
         this.clients = new ConcurrentHashMap<>();
@@ -129,10 +128,6 @@ public class TranscriptServer {
                 vkSpeed, vkHomeAfterEnter, vkIdeMode, vkHumanTyping);
     }
 
-    /**
-     * Удаляет все файлы из папки images при старте сервера
-     * (остатки от предыдущей сессии).
-     */
     private void cleanImagesDirectoryOnStartup() {
         if (!Files.exists(IMAGES_DIR) || !Files.isDirectory(IMAGES_DIR)) {
             return;
@@ -813,6 +808,14 @@ public class TranscriptServer {
                             w = dims[0];
                             h = dims[1];
                         }
+                    }
+
+                    // Заменяем плейсхолдер в тексте на реальное имя сохранённого файла,
+                    // чтобы ссылка в тексте совпадала с именем файла-вложения.
+                    if (imgId != null && !imgId.isEmpty()) {
+                        text = text.replace("](" + imgId + ")", "](" + fileName + ")");
+                        text = text.replace("[" + imgId + "]", "[" + fileName + "]");
+                        text = text.replace("[" + imgId + ":", "[" + fileName + ":");
                     }
 
                     attached.add(new TranscriptEntry.AttachedImage(
