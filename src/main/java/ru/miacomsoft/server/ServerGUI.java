@@ -3,7 +3,6 @@ package ru.miacomsoft.server;
 import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.vk.VirtualKeyboardService;
-import ru.miacomsoft.server.vk.VirtualKeyboardSettingsDialog;
 
 import javax.swing.*;
 import javax.swing.border.TitledBorder;
@@ -32,7 +31,6 @@ public class ServerGUI extends JFrame {
     private JProgressBar vkProgressBar;
     private JButton vkPauseResumeBtn;
     private JButton vkStopBtn;
-    private JButton vkSettingsBtn;
     private Timer vkUiTimer;
 
     public ServerGUI(TranscriptServer server) {
@@ -128,6 +126,11 @@ public class ServerGUI extends JFrame {
         clearAllButton.addActionListener(e -> clearAllClients());
         rightPanel.add(clearAllButton);
 
+        JButton settingsBtn = new JButton("⚙ Настройки");
+        settingsBtn.setToolTipText("Настройки Ollama, озвучки и виртуальной клавиатуры");
+        settingsBtn.addActionListener(e -> openSettings());
+        rightPanel.add(settingsBtn);
+
         panel.add(leftPanel, BorderLayout.WEST);
         panel.add(rightPanel, BorderLayout.EAST);
 
@@ -172,10 +175,6 @@ public class ServerGUI extends JFrame {
         vkStopBtn.setEnabled(false);
         vkStopBtn.addActionListener(e -> onVkStop());
         rightRow.add(vkStopBtn);
-
-        vkSettingsBtn = new JButton("⚙ Настройки ВК");
-        vkSettingsBtn.addActionListener(e -> openVkSettings());
-        rightRow.add(vkSettingsBtn);
 
         panel.add(rightRow, BorderLayout.EAST);
 
@@ -222,10 +221,6 @@ public class ServerGUI extends JFrame {
             vkPauseResumeBtn.setText(paused ? "▶ Продолжить" : "⏸ Пауза");
             vkStopBtn.setEnabled(true);
         } else {
-            if (!vkProgressBar.getString().isEmpty()
-                    && !vkProgressBar.getString().startsWith("100%")) {
-                // после завершения оставляем последний процент, но меняем статус
-            }
             if ("ВК: печать…".equals(vkStatusLabel.getText())
                     || "ВК: пауза".equals(vkStatusLabel.getText())) {
                 vkStatusLabel.setText("ВК: не запущена");
@@ -258,20 +253,18 @@ public class ServerGUI extends JFrame {
         updateVkUi();
     }
 
-    private void openVkSettings() {
-        VirtualKeyboardSettingsDialog dlg = new VirtualKeyboardSettingsDialog(this, server);
-        dlg.setVisible(true);
-        if (!dlg.isConfirmed()) return;
+    // ---- Единое окно настроек ----
 
-        server.setVkConfig(
-                dlg.getResultTransport(),
-                dlg.getResultComPort(),
-                dlg.getResultWifiIp(),
-                dlg.getResultWifiPort(),
-                dlg.getResultSpeed(),
-                dlg.getResultHomeAfterEnter(),
-                dlg.getResultIdeMode(),
-                dlg.getResultHumanTyping());
+    private void openSettings() {
+        openSettings(SettingsDialog.TAB_OLLAMA);
+    }
+
+    private void openSettings(String initialTab) {
+        SettingsDialog dlg = new SettingsDialog(this, server, initialTab);
+        dlg.setVisible(true);
+        if (dlg.isConfirmed()) {
+            llmPanel.onExternalSettingsChanged();
+        }
     }
 
     // ---- Уведомления от VirtualKeyboardService ----
@@ -404,7 +397,6 @@ public class ServerGUI extends JFrame {
         SwingUtilities.invokeLater(() -> {
             tabbedPane.removeAll();
 
-            // Постоянная вкладка LLM — всегда первая.
             tabbedPane.addTab(LLM_TAB_TITLE, llmPanel);
 
             Map<String, ClientSession> clients = server.getClients();
@@ -810,7 +802,6 @@ public class ServerGUI extends JFrame {
         }
 
         if (vk.isRunning()) {
-            // дозапись в конец
             vk.submit(text);
             vkStatusLabel.setText("ВК: печать… (+дозапись)");
             vkStatusLabel.setForeground(new Color(46, 125, 50));
@@ -820,9 +811,9 @@ public class ServerGUI extends JFrame {
         if ("COM".equalsIgnoreCase(vk.getTransportType())
                 && (vk.getComPort() == null || vk.getComPort().isEmpty())) {
             JOptionPane.showMessageDialog(this,
-                    "COM порт не настроен. Откройте «⚙ Настройки ВК».",
+                    "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».",
                     "Настройки ВК", JOptionPane.WARNING_MESSAGE);
-            openVkSettings();
+            openSettings(SettingsDialog.TAB_VK);
             return;
         }
 

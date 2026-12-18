@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Multi-Block Text Copier",
+  "version": "2.0",
+  "description": "Копирует текст из блоков и отправляет на сервер стенографа",
+  "permissions": ["storage", "clipboardWrite"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Multi-Block Text Copier"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "copy_blocks_hotkey": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y"
+      },
+      "description": "Копировать блоки (горячая клавиша)"
+    }
+  }
+}

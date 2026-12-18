@@ -6,21 +6,18 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.Random;
 
 /**
- * Виртуальная клавиатура: отправляет текст на ESP8266 → ATmega32U4
- * (эмуляция нажатий клавиш) через COM-порт или WiFi (TCP).
+ * Виртуальная клавиатура: неблокирующая отправка текста на ESP8266 → ATmega32U4
+ * через COM-порт или WiFi (TCP).
  *
- * Возможности:
- *   • печать текста с протоколом KeyCodes (раскладка, IDE-режим, «живой набор»);
- *   • пауза / продолжение / стоп;
- *   • дозапись: если печать идёт, новый текст добавляется в конец
- *     недочитанного на новой строке, ETA пересчитывается;
- *   • ETA (осталось мс), прогресс (отправлено/всего символов).
- *
- * Настройки задаются через updateConfig(...), сохраняются в TranscriptServer.
+ * Ключевое отличие от предыдущей версии: I/O и Thread.sleep() выполняются
+ * ВНЕ synchronized-блока, поэтому EDT (кнопки, ETA-таймер, прокрутка)
+ * не замирают во время печати.
  */
 public final class VirtualKeyboardService {
 
@@ -30,11 +27,10 @@ public final class VirtualKeyboardService {
     }
 
     private static final long ATMEGA_CHAR_DELAY_MS = 50;
-    private static final long LAYOUT_SWITCH_MS     = 600;
     private static final int  DEFAULT_TCP_TIMEOUT_MS = 5000;
 
     // ---- Настройки ----
-    private volatile String  transportType = "COM";              // "COM" | "WIFI"
+    private volatile String  transportType = "COM";
     private volatile String  comPort       = "";
     private volatile String  wifiIp        = "192.168.131.196";
     private volatile int     wifiPort      = 8200;
@@ -45,7 +41,7 @@ public final class VirtualKeyboardService {
 
     private volatile Listener listener;
 
-    // ---- Состояние ----
+    // ---- Состояние (все обращения — под lock) ----
     private final Object lock = new Object();
     private final StringBuilder pending = new StringBuilder();
     private int currentIndex = 0;
@@ -55,8 +51,9 @@ public final class VirtualKeyboardService {
     private boolean running = false;
     private boolean paused = false;
     private boolean shutdown = false;
+    private boolean needsPlanRecalc = false;
 
-    // ---- Состояние раскладки/IDE ----
+    // ---- Состояние раскладки/IDE (только worker меняет, под lock) ----
     private boolean stateIsEnglish = true;
     private final Deque<Character> stateStack = new ArrayDeque<>();
     private char statePrevChar = 0;
@@ -64,6 +61,11 @@ public final class VirtualKeyboardService {
     private final Random random = new Random();
     private final Thread worker;
     private Transport transport;
+
+    // Операция внутри одного символа: write(b) или sleep(ms)
+    private interface VkAction {
+        void run() throws Exception;
+    }
 
     public VirtualKeyboardService() {
         worker = new Thread(this::workerLoop, "vk-worker");
@@ -109,13 +111,9 @@ public final class VirtualKeyboardService {
     public boolean isHumanTyping()     { return humanTyping; }
 
     // ============================================================
-    //  Публичное API печати
+    //  Публичное API печати (всё быстрое, вызывается с EDT)
     // ============================================================
 
-    /**
-     * Отправить текст на печать.
-     * Если печать уже идёт — текст добавляется в конец недочитанного на новой строке.
-     */
     public void submit(String text) {
         if (text == null) return;
         String prepared = prepareMessage(text);
@@ -130,23 +128,17 @@ public final class VirtualKeyboardService {
                 stateIsEnglish = true;
                 stateStack.clear();
                 statePrevChar = 0;
-
-                humanDelays = humanTyping
-                        ? generateHumanDelays(prepared.length())
-                        : null;
-
-                recalcPlan();
+                humanDelays = humanTyping ? generateHumanDelays(prepared.length()) : null;
+                cumulativeMs = null;
+                needsPlanRecalc = true;
                 running = true;
                 paused = false;
-                lock.notifyAll();
             } else {
                 pending.append("\n").append(prepared);
-                if (humanTyping) {
-                    extendHumanDelays(1 + prepared.length());
-                }
-                recalcPlan();
-                lock.notifyAll();
+                if (humanTyping) extendHumanDelays(1 + prepared.length());
+                needsPlanRecalc = true;
             }
+            lock.notifyAll();
         }
     }
 
@@ -177,6 +169,7 @@ public final class VirtualKeyboardService {
             planStartIndex = 0;
             cumulativeMs = null;
             humanDelays = null;
+            needsPlanRecalc = false;
             lock.notifyAll();
         }
     }
@@ -190,21 +183,10 @@ public final class VirtualKeyboardService {
         }
     }
 
-    public boolean isRunning() {
-        synchronized (lock) { return running; }
-    }
-
-    public boolean isPaused() {
-        synchronized (lock) { return paused; }
-    }
-
-    public int getTotalChars() {
-        synchronized (lock) { return pending.length(); }
-    }
-
-    public int getSentChars() {
-        synchronized (lock) { return currentIndex; }
-    }
+    public boolean isRunning() { synchronized (lock) { return running; } }
+    public boolean isPaused()  { synchronized (lock) { return paused; } }
+    public int getTotalChars() { synchronized (lock) { return pending.length(); } }
+    public int getSentChars()  { synchronized (lock) { return currentIndex; } }
 
     public long getRemainingMs() {
         synchronized (lock) {
@@ -230,7 +212,6 @@ public final class VirtualKeyboardService {
                 if (shutdown) return;
             }
 
-            // Открытие транспорта
             try {
                 transport = createTransport();
                 transport.open();
@@ -242,6 +223,7 @@ public final class VirtualKeyboardService {
                     currentIndex = 0;
                     planStartIndex = 0;
                     cumulativeMs = null;
+                    needsPlanRecalc = false;
                 }
                 notifyError("Не удалось открыть транспорт: " + e.getMessage());
                 continue;
@@ -260,6 +242,7 @@ public final class VirtualKeyboardService {
                     planStartIndex = 0;
                     cumulativeMs = null;
                     humanDelays = null;
+                    needsPlanRecalc = false;
                 }
                 try { transport.close(); } catch (Exception ignored) {}
                 transport = null;
@@ -269,105 +252,119 @@ public final class VirtualKeyboardService {
     }
 
     private void printLoop() throws Exception {
+        final Transport t = transport;
+
         while (true) {
+            List<VkAction> actions;
+
             synchronized (lock) {
                 while (running && paused) {
                     try { lock.wait(100); } catch (InterruptedException e) { return; }
                 }
                 if (!running) return;
+
+                if (needsPlanRecalc) {
+                    recalcPlan();
+                    needsPlanRecalc = false;
+                }
+
                 if (currentIndex >= pending.length()) return;
 
-                char c = pending.charAt(currentIndex);
-                long byteMs = Math.max(speed, ATMEGA_CHAR_DELAY_MS);
+                final int idx = currentIndex;
+                final char c = pending.charAt(idx);
+                final long byteMs = Math.max(speed, ATMEGA_CHAR_DELAY_MS);
+                final boolean doHomeAfterEnter = homeAfterEnter;
+                final boolean doIdeMode = ideMode;
+                final boolean doHumanTyping = humanTyping;
+                final long humanDelay = (doHumanTyping && humanDelays != null && idx < humanDelays.length)
+                        ? humanDelays[idx] : 0;
 
-                // ---- Перевод строки ----
+                actions = new ArrayList<>();
+
                 if (c == '\n') {
-                    transport.write((byte) KeyCodes.HOME);
-                    Thread.sleep(byteMs);
-                    if (homeAfterEnter) {
-                        transport.write((byte) KeyCodes.HOME_KEY);
-                        Thread.sleep(byteMs);
+                    actions.add(() -> t.write((byte) KeyCodes.HOME));
+                    actions.add(() -> Thread.sleep(byteMs));
+                    if (doHomeAfterEnter) {
+                        actions.add(() -> t.write((byte) KeyCodes.HOME_KEY));
+                        actions.add(() -> Thread.sleep(byteMs));
                     }
-                    if (humanTyping && humanDelays != null
-                            && currentIndex < humanDelays.length) {
-                        Thread.sleep(humanDelays[currentIndex]);
-                    }
+                    if (doHumanTyping) actions.add(() -> Thread.sleep(humanDelay));
                     statePrevChar = c;
-                    currentIndex++;
-                    continue;
-                }
-
-                boolean cyr = KeyCodes.isCyrillic(c);
-
-                // ---- Переключение раскладки ----
-                if (cyr) {
-                    if (stateIsEnglish) {
-                        Thread.sleep(200);
-                        transport.write((byte) KeyCodes.CAPS_LOCK);
-                        Thread.sleep(400);
-                        stateIsEnglish = false;
-                    }
                 } else {
-                    if (!stateIsEnglish && needsEnglishLayout(c)) {
-                        Thread.sleep(200);
-                        transport.write((byte) KeyCodes.CAPS_LOCK);
-                        Thread.sleep(400);
-                        stateIsEnglish = true;
-                    }
-                }
+                    boolean cyr = KeyCodes.isCyrillic(c);
 
-                // ---- IDE-режим ----
-                boolean skippedByIde = false;
-                if (ideMode && !cyr) {
-                    boolean escaped = (statePrevChar == '\\');
-                    if (!escaped) {
-                        if (isQuote(c)) {
-                            if (!stateStack.isEmpty() && stateStack.peek() == c) {
-                                stateStack.pop();
-                                skippedByIde = true;
-                            } else {
-                                stateStack.push(c);
-                            }
-                        } else if (isOpeningBracket(c)) {
-                            stateStack.push(closingFor(c));
-                        } else if (isClosingBracket(c)) {
-                            if (!stateStack.isEmpty() && stateStack.peek() == c) {
-                                stateStack.pop();
-                                skippedByIde = true;
+                    if (cyr) {
+                        if (stateIsEnglish) {
+                            actions.add(() -> Thread.sleep(200));
+                            actions.add(() -> t.write((byte) KeyCodes.CAPS_LOCK));
+                            actions.add(() -> Thread.sleep(400));
+                            stateIsEnglish = false;
+                        }
+                    } else {
+                        if (!stateIsEnglish && needsEnglishLayout(c)) {
+                            actions.add(() -> Thread.sleep(200));
+                            actions.add(() -> t.write((byte) KeyCodes.CAPS_LOCK));
+                            actions.add(() -> Thread.sleep(400));
+                            stateIsEnglish = true;
+                        }
+                    }
+
+                    boolean skippedByIde = false;
+                    if (doIdeMode && !cyr) {
+                        boolean escaped = (statePrevChar == '\\');
+                        if (!escaped) {
+                            if (isQuote(c)) {
+                                if (!stateStack.isEmpty() && stateStack.peek() == c) {
+                                    stateStack.pop();
+                                    skippedByIde = true;
+                                } else {
+                                    stateStack.push(c);
+                                }
+                            } else if (isOpeningBracket(c)) {
+                                stateStack.push(closingFor(c));
+                            } else if (isClosingBracket(c)) {
+                                if (!stateStack.isEmpty() && stateStack.peek() == c) {
+                                    stateStack.pop();
+                                    skippedByIde = true;
+                                }
                             }
                         }
                     }
-                }
 
-                if (skippedByIde) {
-                    transport.write((byte) KeyCodes.LEFT_ARROW);
-                    Thread.sleep(byteMs);
-                } else if (cyr) {
-                    Integer code = KeyCodes.KEY_CODES_RUS.get(c);
-                    if (code != null) {
-                        transport.write((byte) (code & 0xFF));
-                        Thread.sleep(byteMs);
+                    if (skippedByIde) {
+                        actions.add(() -> t.write((byte) KeyCodes.LEFT_ARROW));
+                        actions.add(() -> Thread.sleep(byteMs));
+                    } else if (cyr) {
+                        Integer code = KeyCodes.KEY_CODES_RUS.get(c);
+                        if (code != null) {
+                            final byte b = (byte)(code & 0xFF);
+                            actions.add(() -> t.write(b));
+                            actions.add(() -> Thread.sleep(byteMs));
+                        }
+                    } else {
+                        if (c <= 255) {
+                            final byte b = (byte) c;
+                            actions.add(() -> t.write(b));
+                            actions.add(() -> Thread.sleep(byteMs));
+                        }
                     }
-                } else {
-                    if (c <= 255) {
-                        transport.write((byte) (c & 0xFF));
-                        Thread.sleep(byteMs);
-                    }
+
+                    if (doHumanTyping) actions.add(() -> Thread.sleep(humanDelay));
+                    statePrevChar = c;
                 }
 
-                if (humanTyping && humanDelays != null
-                        && currentIndex < humanDelays.length) {
-                    Thread.sleep(humanDelays[currentIndex]);
-                }
+                currentIndex = idx + 1;
+            }
 
-                statePrevChar = c;
-                currentIndex++;
+            // === Вне lock: выполняем I/O и sleep ===
+            for (VkAction a : actions) {
+                a.run();
             }
         }
     }
 
     // ============================================================
-    //  План (ETA)
+    //  План (ETA) — вызывается worker-ом под lock
     // ============================================================
 
     private void recalcPlan() {
@@ -377,10 +374,9 @@ public final class VirtualKeyboardService {
             cumulativeMs = new long[1];
             return;
         }
-        cumulativeMs = new long[len + 1];
+        long[] cum = new long[len + 1];
 
         long byteMs = Math.max(speed, ATMEGA_CHAR_DELAY_MS);
-
         boolean isEng = stateIsEnglish;
         Deque<Character> stack = new ArrayDeque<>(stateStack);
         char prev = statePrevChar;
@@ -398,21 +394,15 @@ public final class VirtualKeyboardService {
                 }
                 prev = c;
                 total += step;
-                cumulativeMs[i - currentIndex + 1] = total;
+                cum[i - currentIndex + 1] = total;
                 continue;
             }
 
             boolean cyr = KeyCodes.isCyrillic(c);
             if (cyr) {
-                if (isEng) {
-                    step += LAYOUT_SWITCH_MS + byteMs;
-                    isEng = false;
-                }
+                if (isEng) { step += 600 + byteMs; isEng = false; }
             } else {
-                if (!isEng && needsEnglishLayout(c)) {
-                    step += LAYOUT_SWITCH_MS + byteMs;
-                    isEng = true;
-                }
+                if (!isEng && needsEnglishLayout(c)) { step += 600 + byteMs; isEng = true; }
             }
 
             boolean skippedByIde = false;
@@ -420,19 +410,11 @@ public final class VirtualKeyboardService {
                 boolean escaped = (prev == '\\');
                 if (!escaped) {
                     if (isQuote(c)) {
-                        if (!stack.isEmpty() && stack.peek() == c) {
-                            stack.pop();
-                            skippedByIde = true;
-                        } else {
-                            stack.push(c);
-                        }
-                    } else if (isOpeningBracket(c)) {
-                        stack.push(closingFor(c));
-                    } else if (isClosingBracket(c)) {
-                        if (!stack.isEmpty() && stack.peek() == c) {
-                            stack.pop();
-                            skippedByIde = true;
-                        }
+                        if (!stack.isEmpty() && stack.peek() == c) { stack.pop(); skippedByIde = true; }
+                        else stack.push(c);
+                    } else if (isOpeningBracket(c)) stack.push(closingFor(c));
+                    else if (isClosingBracket(c)) {
+                        if (!stack.isEmpty() && stack.peek() == c) { stack.pop(); skippedByIde = true; }
                     }
                 }
             }
@@ -440,35 +422,30 @@ public final class VirtualKeyboardService {
             if (skippedByIde) {
                 step += byteMs;
                 prev = c;
-                if (humanTyping && humanDelays != null && i < humanDelays.length) {
-                    step += humanDelays[i];
-                }
+                if (humanTyping && humanDelays != null && i < humanDelays.length) step += humanDelays[i];
                 total += step;
-                cumulativeMs[i - currentIndex + 1] = total;
+                cum[i - currentIndex + 1] = total;
                 continue;
             }
 
             if (cyr) {
                 if (KeyCodes.KEY_CODES_RUS.get(c) != null) step += byteMs;
                 prev = c;
-                if (humanTyping && humanDelays != null && i < humanDelays.length) {
-                    step += humanDelays[i];
-                }
+                if (humanTyping && humanDelays != null && i < humanDelays.length) step += humanDelays[i];
             } else {
                 if (c <= 255) {
                     step += byteMs;
                     prev = c;
-                    if (humanTyping && humanDelays != null && i < humanDelays.length) {
-                        step += humanDelays[i];
-                    }
+                    if (humanTyping && humanDelays != null && i < humanDelays.length) step += humanDelays[i];
                 } else {
                     prev = c;
                 }
             }
 
             total += step;
-            cumulativeMs[i - currentIndex + 1] = total;
+            cum[i - currentIndex + 1] = total;
         }
+        cumulativeMs = cum;
     }
 
     // ============================================================
@@ -513,18 +490,9 @@ public final class VirtualKeyboardService {
                 .replace("\t", "    ");
     }
 
-    private static boolean isQuote(char c) {
-        return c == '"' || c == '\'' || c == '`';
-    }
-
-    private static boolean isOpeningBracket(char c) {
-        return c == '(' || c == '[' || c == '{';
-    }
-
-    private static boolean isClosingBracket(char c) {
-        return c == ')' || c == ']' || c == '}';
-    }
-
+    private static boolean isQuote(char c) { return c == '"' || c == '\'' || c == '`'; }
+    private static boolean isOpeningBracket(char c) { return c == '(' || c == '[' || c == '{'; }
+    private static boolean isClosingBracket(char c) { return c == ')' || c == ']' || c == '}'; }
     private static char closingFor(char opening) {
         switch (opening) {
             case '(': return ')';
@@ -533,7 +501,6 @@ public final class VirtualKeyboardService {
             default:  return opening;
         }
     }
-
     private static boolean needsEnglishLayout(char c) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
         String punct = "[]\\;',./~@#$^&|_`{}:<>?\"";
@@ -542,16 +509,11 @@ public final class VirtualKeyboardService {
 
     private void notifyFinished() {
         Listener l = listener;
-        if (l != null) {
-            try { l.onFinished(); } catch (Throwable ignored) {}
-        }
+        if (l != null) { try { l.onFinished(); } catch (Throwable ignored) {} }
     }
-
     private void notifyError(String message) {
         Listener l = listener;
-        if (l != null) {
-            try { l.onError(message); } catch (Throwable ignored) {}
-        }
+        if (l != null) { try { l.onError(message); } catch (Throwable ignored) {} }
     }
 
     // ============================================================
@@ -559,8 +521,7 @@ public final class VirtualKeyboardService {
     // ============================================================
 
     private Transport createTransport() throws Exception {
-        String type = transportType;
-        if ("WIFI".equalsIgnoreCase(type)) {
+        if ("WIFI".equalsIgnoreCase(transportType)) {
             return new WifiTransport(wifiIp, wifiPort);
         }
         if (comPort == null || comPort.isEmpty()) {
@@ -578,66 +539,35 @@ public final class VirtualKeyboardService {
     private static final class SerialTransport implements Transport {
         private final String portName;
         private SerialPort port;
-
-        SerialTransport(String portName) {
-            this.portName = portName;
-        }
-
-        @Override
-        public void open() {
+        SerialTransport(String portName) { this.portName = portName; }
+        @Override public void open() {
             port = SerialPort.getCommPort(portName);
-            if (!port.openPort()) {
-                throw new IllegalStateException("Не удалось открыть COM порт: " + portName);
-            }
+            if (!port.openPort()) throw new IllegalStateException("Не удалось открыть COM порт: " + portName);
             port.setComPortParameters(9600, 8, 1, 0);
         }
-
-        @Override
-        public void close() {
-            if (port != null && port.isOpen()) port.closePort();
-        }
-
-        @Override
-        public void write(byte b) {
-            if (port == null || !port.isOpen()) {
-                throw new IllegalStateException("COM порт закрыт");
-            }
+        @Override public void close() { if (port != null && port.isOpen()) port.closePort(); }
+        @Override public void write(byte b) {
+            if (port == null || !port.isOpen()) throw new IllegalStateException("COM порт закрыт");
             int written = port.writeBytes(new byte[]{b}, 1);
-            if (written != 1) {
-                throw new IllegalStateException(
-                        "Ошибка записи в COM порт (байт=" + (b & 0xFF)
-                                + ", записано=" + written + ")");
-            }
+            if (written != 1) throw new IllegalStateException("Ошибка записи в COM порт");
         }
     }
 
     private static final class WifiTransport implements Transport {
-        private final String host;
-        private final int port;
-        private Socket socket;
-        private OutputStream out;
-
-        WifiTransport(String host, int port) {
-            this.host = host;
-            this.port = port;
-        }
-
-        @Override
-        public void open() throws Exception {
+        private final String host; private final int port;
+        private Socket socket; private OutputStream out;
+        WifiTransport(String host, int port) { this.host = host; this.port = port; }
+        @Override public void open() throws Exception {
             socket = new Socket();
             socket.setTcpNoDelay(true);
             socket.connect(new InetSocketAddress(host, port), DEFAULT_TCP_TIMEOUT_MS);
             out = socket.getOutputStream();
         }
-
-        @Override
-        public void close() throws Exception {
-            try { if (out != null)    out.close();    } catch (Exception ignored) {}
+        @Override public void close() throws Exception {
+            try { if (out != null) out.close(); } catch (Exception ignored) {}
             try { if (socket != null) socket.close(); } catch (Exception ignored) {}
         }
-
-        @Override
-        public void write(byte b) throws Exception {
+        @Override public void write(byte b) throws Exception {
             if (out == null) throw new IllegalStateException("Нет соединения");
             out.write(b);
             out.flush();

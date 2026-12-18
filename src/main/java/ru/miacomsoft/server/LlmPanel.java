@@ -1,8 +1,6 @@
 package ru.miacomsoft.server;
 
-import ru.miacomsoft.server.llm.GovorilkaSettingsDialog;
 import ru.miacomsoft.server.llm.OllamaClient;
-import ru.miacomsoft.server.llm.OllamaSettingsDialog;
 import ru.miacomsoft.server.llm.PromptPreset;
 import ru.miacomsoft.server.llm.PromptPresetDialog;
 import ru.miacomsoft.server.llm.PromptPresetStore;
@@ -44,7 +42,6 @@ public final class LlmPanel extends JPanel {
     // ---- Озвучка ----
     private JButton speakLastBtn;
     private JButton stopSpeechBtn;
-    private JButton govorilkaSettingsBtn;
     private JCheckBox autoReadCheck;
     private Timer speechMonitorTimer;
 
@@ -81,7 +78,6 @@ public final class LlmPanel extends JPanel {
     private JButton chatStopBtn;
     private JButton chatAttachBtn;
     private JPanel chatAttachmentsPanel;
-    private JButton ollamaSettingsBtn;
     private JButton clearChatBtn;
     private JButton copyLastBtn;
     private JButton copyLastCodeBtn;
@@ -147,6 +143,20 @@ public final class LlmPanel extends JPanel {
             pingModelNow();
             startKeepAliveTimer();
         }
+    }
+
+    /**
+     * Вызывается ServerGUI после закрытия SettingsDialog с OK — нужно,
+     * чтобы перечитать keep-alive / auto-read и перезапустить таймеры/пинг.
+     */
+    public void onExternalSettingsChanged() {
+        if (server.isOllamaKeepAlive()) {
+            pingModelNow();
+            startKeepAliveTimer();
+        } else {
+            stopKeepAliveTimer();
+        }
+        syncGovorilkaFromServer();
     }
 
     // ============================================================
@@ -301,14 +311,6 @@ public final class LlmPanel extends JPanel {
         right.setBorder(new TitledBorder("Ответ LLM (чат)"));
 
         JPanel header = new JPanel(new WrapLayout(FlowLayout.RIGHT, 5, 0));
-
-        ollamaSettingsBtn = new JButton("⚙ Настройки Ollama");
-        ollamaSettingsBtn.addActionListener(e -> openOllamaSettings());
-        header.add(ollamaSettingsBtn);
-
-        govorilkaSettingsBtn = new JButton("⚙ Настройки Govorilka");
-        govorilkaSettingsBtn.addActionListener(e -> openGovorilkaSettings());
-        header.add(govorilkaSettingsBtn);
 
         autoReadCheck = new JCheckBox("Автоозвучка");
         autoReadCheck.setOpaque(false);
@@ -779,9 +781,7 @@ public final class LlmPanel extends JPanel {
             int lines = code.isEmpty() ? 0 : code.split("\n", -1).length;
             JMenuItem item = new JMenuItem("Блок #" + blockNumber
                     + " (" + lines + " строк)");
-            item.addActionListener(e -> {
-                sendTextToVk(code);
-            });
+            item.addActionListener(e -> sendTextToVk(code));
             menu.add(item);
         }
         menu.show(sendLastCodeToVkBtn, 0, sendLastCodeToVkBtn.getHeight());
@@ -1219,7 +1219,6 @@ public final class LlmPanel extends JPanel {
         sendLastToVkBtn.setEnabled(!running);
         sendLastCodeToVkBtn.setEnabled(!running);
         if (speakLastBtn != null) speakLastBtn.setEnabled(!running);
-        if (govorilkaSettingsBtn != null) govorilkaSettingsBtn.setEnabled(!running);
     }
 
     // ============================================================
@@ -1284,41 +1283,8 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Настройки Ollama + keep-alive
+    //  Keep-alive
     // ============================================================
-
-    private void openOllamaSettings() {
-        OllamaSettingsDialog dlg = new OllamaSettingsDialog(
-                SwingUtilities.getWindowAncestor(this), server);
-        dlg.setVisible(true);
-        if (!dlg.isConfirmed()) return;
-
-        String  url               = dlg.getResultUrl();
-        String  chatModel         = dlg.getResultChatModel();
-        String  rephraseUrl       = dlg.getResultRephraseUrl();
-        boolean rephraseSameUrl   = dlg.getResultRephraseSameUrl();
-        String  rephraseModel     = dlg.getResultRephraseModel();
-        boolean rephraseSameModel = dlg.getResultRephraseSameModel();
-        boolean keepAlive         = dlg.getResultKeepAlive();
-
-        boolean wasKeepAlive = server.isOllamaKeepAlive();
-        String oldModel = server.getOllamaModel();
-        String oldUrl   = server.getOllamaUrl();
-
-        server.setOllamaConfig(url, chatModel,
-                rephraseUrl, rephraseSameUrl,
-                rephraseModel, rephraseSameModel,
-                server.getOllamaSystemPrompt(), keepAlive);
-
-        boolean modelChanged = !oldModel.equals(chatModel) || !oldUrl.equals(url);
-
-        if (keepAlive) {
-            if (!wasKeepAlive || modelChanged) pingModelNow();
-            startKeepAliveTimer();
-        } else {
-            stopKeepAliveTimer();
-        }
-    }
 
     private void pingModelNow() {
         OllamaClient pingClient = new OllamaClient();
@@ -1426,7 +1392,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Govorilka: настройки, озвучка, стоп
+    //  Govorilka
     // ============================================================
 
     private void syncGovorilkaFromServer() {
@@ -1467,23 +1433,6 @@ public final class LlmPanel extends JPanel {
 
     private void stopSpeech() {
         server.stopSpeaking();
-    }
-
-    private void openGovorilkaSettings() {
-        GovorilkaSettingsDialog dlg = new GovorilkaSettingsDialog(
-                SwingUtilities.getWindowAncestor(this), server);
-        dlg.setVisible(true);
-        if (!dlg.isConfirmed()) return;
-
-        server.setGovorilkaConfig(
-                dlg.getResultExePath(),
-                dlg.getResultVoice(),
-                dlg.getResultSpeed(),
-                dlg.getResultPitch(),
-                dlg.getResultVolume());
-
-        responseStatusLabel.setText("✓ Настройки Govorilka сохранены");
-        responseStatusLabel.setForeground(new Color(46, 125, 50));
     }
 
     // ============================================================

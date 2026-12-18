@@ -1,0 +1,555 @@
+// content.js - Multi-Block Text Copier (v2)
+(function () {
+  'use strict';
+
+  // ========== НАСТРОЙКИ (загружаются из chrome.storage.local) ==========
+  const settings = {
+    serverUrl: 'http://192.168.15.3:8080',
+    authorName: 'ChromeExtension',
+    enabled: false
+  };
+
+  // ========== РЕЖИМ ВЫБОРА ЭЛЕМЕНТА ==========
+  let isElementSelectionMode = false;
+  let highlightedElement = null;
+  let originalCursor = '';
+
+  // ========== ЗАГРУЗКА НАСТРОЕК ==========
+  function loadSettings(callback) {
+    chrome.storage.local.get(
+      { serverUrl: settings.serverUrl, authorName: settings.authorName, enabled: false },
+      (data) => {
+        settings.serverUrl = data.serverUrl || settings.serverUrl;
+        settings.authorName = data.authorName || settings.authorName;
+        settings.enabled = !!data.enabled;
+        if (typeof callback === 'function') callback();
+      }
+    );
+  }
+
+  // Реакция на смену настроек из popup — без перезагрузки страницы
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+
+    if (changes.enabled) {
+      const wasEnabled = settings.enabled;
+      settings.enabled = !!changes.enabled.newValue;
+
+      if (!wasEnabled && settings.enabled) {
+        console.log('✅ Multi-Block Text Copier: плагин ВКЛЮЧЁН');
+        printHotkeys();
+      } else if (wasEnabled && !settings.enabled) {
+        console.log('⏹ Multi-Block Text Copier: плагин ВЫКЛЮЧЕН');
+        if (isElementSelectionMode) stopElementSelection();
+      }
+    }
+    if (changes.serverUrl) {
+      settings.serverUrl = changes.serverUrl.newValue || settings.serverUrl;
+    }
+    if (changes.authorName) {
+      settings.authorName = changes.authorName.newValue || settings.authorName;
+    }
+  });
+
+  // ========== ПЕЧАТЬ ГОРЯЧИХ КЛАВИШ ==========
+  function printHotkeys() {
+    console.log('📌 Горячие клавиши Multi-Block Text Copier:');
+    console.log('   • Q + W  /  Й + Ц — скопировать блоки (описание + код)');
+    console.log('   • T / Е           — скопировать блоки (дубль)');
+    console.log('   • R / К           — выбрать элемент на странице');
+    console.log('   • Esc             — отменить выбор элемента');
+    console.log('   • Ctrl + Shift + Y — скопировать блоки (глобальная команда)');
+    console.log(`   📡 Сервер: ${settings.serverUrl}`);
+    console.log(`   🏷 Имя источника: ${settings.authorName}`);
+  }
+
+  // ========== КОПИРОВАНИЕ + ОТПРАВКА + ОЧИСТКА БУФЕРА ==========
+  function copyAndSend(text, sourceDesc) {
+    if (!text || !text.trim()) {
+      console.warn('⚠️ Нет текста для копирования');
+      return;
+    }
+
+    navigator.clipboard.writeText(text)
+      .then(() => {
+        console.log(`📋 [${sourceDesc}] скопировано в буфер (${text.length} симв.)`);
+        sendToServerAndMaybeClear(text, sourceDesc);
+      })
+      .catch((err) => {
+        console.error('❌ Ошибка записи в буфер:', err);
+      });
+  }
+
+  function sendToServerAndMaybeClear(text, sourceDesc) {
+    if (!settings.enabled) {
+      console.log('ℹ️ Плагин выключен — на сервер не отправляем, буфер сохранён.');
+      return;
+    }
+
+    chrome.runtime.sendMessage(
+      {
+        action: 'sendToServer',
+        serverUrl: settings.serverUrl,
+        authorName: settings.authorName,
+        text: text
+      },
+      (resp) => {
+        if (chrome.runtime.lastError) {
+          console.warn('⚠️ Не удалось связаться с background:', chrome.runtime.lastError.message);
+          console.log('ℹ️ Буфер НЕ очищен — сообщение осталось в буфере обмена.');
+          return;
+        }
+
+        if (resp && resp.ok) {
+          console.log(`✅ Сервер принял [${sourceDesc}]. Очищаем буфер обмена.`);
+          clearClipboard();
+        } else {
+          console.warn(
+            '❌ Сервер не принял сообщение:',
+            resp && resp.error ? resp.error : 'нет ответа'
+          );
+          console.log('ℹ️ Буфер НЕ очищен — сообщение осталось в буфере обмена.');
+        }
+      }
+    );
+  }
+
+  function clearClipboard() {
+    navigator.clipboard.writeText('')
+      .then(() => console.log('🧹 Буфер обмена очищен.'))
+      .catch((err) => console.warn('⚠️ Не удалось очистить буфер:', err));
+  }
+
+  // ========== КОПИРОВАНИЕ ПРЕДОПРЕДЕЛЁННЫХ БЛОКОВ ==========
+  function copyBlocks() {
+    if (!settings.enabled) {
+      console.log('ℹ️ Плагин выключен. Включите его через иконку расширения.');
+      return;
+    }
+
+    const blocks = [
+      { selector: '[aria-labelledby="tab-description"]', name: 'ОПИСАНИЕ' },
+      { selector: '.view-lines', name: 'КОД' }
+    ];
+
+    let allText = '';
+
+    blocks.forEach((block) => {
+      const element = document.querySelector(block.selector);
+      if (element) {
+        const blockText = convertToText(element);
+        if (blockText.trim()) {
+          if (allText) allText += '\n\n';
+          if (block.name === 'КОД') {
+            allText += `// === ${block.name.toUpperCase()} ===\n${transformCode(blockText)}`;
+          } else {
+            allText += `// === ${block.name.toUpperCase()} ===\n${blockText}`;
+          }
+        }
+      }
+    });
+
+    if (allText) {
+      copyAndSend(allText, 'предопределённые блоки');
+    } else {
+      console.warn('❌ Блоки не найдены на странице');
+    }
+  }
+
+  // ========== РЕЖИМ ВЫБОРА ЭЛЕМЕНТА ==========
+  function startElementSelection() {
+    if (!settings.enabled) {
+      console.log('ℹ️ Плагин выключен — выбор элемента недоступен.');
+      return;
+    }
+    if (isElementSelectionMode) {
+      stopElementSelection();
+      return;
+    }
+
+    isElementSelectionMode = true;
+    originalCursor = document.body.style.cursor;
+    document.body.style.cursor = 'crosshair';
+
+    document.addEventListener('mouseover', handleMouseOver);
+    document.addEventListener('mouseout', handleMouseOut);
+    document.addEventListener('click', handleElementClick, true);
+    document.addEventListener('keydown', handleEscapeKey, true);
+
+    console.log('🎯 Режим выбора элемента АКТИВИРОВАН (курсор-прицел)');
+  }
+
+  function stopElementSelection() {
+    if (!isElementSelectionMode) return;
+
+    isElementSelectionMode = false;
+
+    if (highlightedElement) {
+      highlightedElement.style.outline = '';
+      highlightedElement = null;
+    }
+
+    if (document.body) {
+      document.body.style.cursor = originalCursor;
+    }
+
+    document.removeEventListener('mouseover', handleMouseOver);
+    document.removeEventListener('mouseout', handleMouseOut);
+    document.removeEventListener('click', handleElementClick, true);
+    document.removeEventListener('keydown', handleEscapeKey, true);
+
+    console.log('🎯 Режим выбора элемента ОТКЛЮЧЕН');
+  }
+
+  function handleMouseOver(e) {
+    if (!isElementSelectionMode) return;
+
+    if (highlightedElement && highlightedElement !== e.target) {
+      highlightedElement.style.outline = '';
+    }
+
+    highlightedElement = e.target;
+    highlightedElement.style.outline = '2px solid #ff4444';
+    highlightedElement.style.outlineOffset = '2px';
+  }
+
+  function handleMouseOut(e) {
+    if (!isElementSelectionMode || !highlightedElement) return;
+
+    if (highlightedElement === e.target) {
+      highlightedElement.style.outline = '';
+      highlightedElement = null;
+    }
+  }
+
+  function handleEscapeKey(event) {
+    if (event.key === 'Escape' && isElementSelectionMode) {
+      event.preventDefault();
+      event.stopPropagation();
+      stopElementSelection();
+    }
+  }
+
+  function handleElementClick(e) {
+    if (!isElementSelectionMode) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const selectedElement = e.target;
+    const convertedText = convertToText(selectedElement);
+
+    const tag = selectedElement.tagName || 'UNKNOWN';
+    const cls = getClassName(selectedElement) || 'нет';
+    const id = selectedElement.id || 'нет';
+
+    const elementInfo =
+      `// === ВЫБРАННЫЙ ЭЛЕМЕНТ: ${tag} ===\n` +
+      `// === КЛАССЫ: ${cls} ===\n` +
+      `// === ID: ${id} ===\n\n` +
+      convertedText;
+
+    copyAndSend(elementInfo, `элемент <${tag}>`);
+    stopElementSelection();
+  }
+
+  function getClassName(el) {
+    if (!el) return '';
+    if (typeof el.className === 'string') return el.className;
+    if (el.className && typeof el.className.baseVal === 'string') return el.className.baseVal;
+    return '';
+  }
+
+  // ========== КОНВЕРТАЦИЯ HTML → ТЕКСТ ==========
+  function convertToText(element) {
+    const clone = element.cloneNode(true);
+
+    const hiddenElements = clone.querySelectorAll(
+      '[style*="display:none"], [style*="display: none"], [hidden]'
+    );
+    hiddenElements.forEach((el) => el.remove());
+
+    const isCodeBlock = element.classList &&
+      (element.classList.contains('view-lines') ||
+       (element.matches && element.matches('.view-lines *')));
+
+    function processElement(el, depth) {
+      depth = depth || 0;
+      let result = '';
+      const indent = ' '.repeat(depth * 2);
+
+      if (el.nodeType === Node.TEXT_NODE) {
+        const text = el.textContent.trim();
+        if (!text) return '';
+        if (isCodeBlock) {
+          const words = text.split(/\s+/);
+          let formatted = '';
+          for (let i = 0; i < words.length; i++) {
+            const word = words[i];
+            const prev = words[i - 1];
+            if (i > 0) {
+              const isSpec = /^[.,;:{}()<>[\]+\-*/=]+$/.test(word);
+              const prevSpec = /^[.,;:{}()<>[\]+\-*/=]+$/.test(prev);
+              if (!isSpec && !prevSpec) formatted += ' ';
+            }
+            formatted += word;
+          }
+          return indent + formatted + '\n';
+        }
+        return indent + text + '\n';
+      }
+
+      if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return '';
+
+      const tagName = el.tagName.toLowerCase();
+
+      switch (tagName) {
+        case 'div': case 'section': case 'article': case 'header':
+        case 'footer': case 'nav': case 'aside': case 'main': case 'p':
+          result += indent + '[' + tagName.toUpperCase() + ']\n';
+          break;
+        case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6':
+          result += indent + '#'.repeat(parseInt(tagName.charAt(1), 10)) + ' ';
+          break;
+        case 'table': result += indent + '[TABLE]\n'; break;
+        case 'tr': result += indent + '|'; break;
+        case 'br': result += '\n'; break;
+        case 'hr': result += indent + '---\n'; break;
+        case 'ul': case 'ol': result += indent + '[LIST]\n'; break;
+        case 'li': result += indent + '• '; break;
+        case 'a': result += indent + '[LINK: '; break;
+        default:
+          if (!['span', 'strong', 'em', 'b', 'i', 'small', 'mark',
+                'del', 'ins', 'sub', 'sup'].includes(tagName)) {
+            result += indent + '<' + tagName + '>\n';
+          }
+      }
+
+      for (const child of el.childNodes) {
+        result += processElement(child, depth + (tagName === 'td' || tagName === 'th' ? 0 : 1));
+      }
+
+      if (tagName === 'a' && el.href) {
+        result = result.replace(
+          /\[LINK: $/,
+          `[LINK: ${el.textContent.trim()}](${el.getAttribute('href') || el.href})\n`
+        );
+      }
+      if (tagName === 'tr') result += '|\n';
+      if (tagName === 'td' || tagName === 'th') {
+        result = el.textContent.trim() + ' | ';
+      }
+
+      if (tagName === 'table') {
+        const rows = [];
+        const tableRows = el.querySelectorAll('tr');
+        tableRows.forEach((row) => {
+          const cells = Array.from(row.querySelectorAll('td, th')).map((cell) =>
+            cell.textContent.trim().replace(/\n/g, ' ')
+          );
+          if (cells.length > 0) rows.push('| ' + cells.join(' | ') + ' |');
+        });
+        if (rows.length > 0) {
+          const sep = '| ' + rows[0].split('|').slice(1, -1).map(() => '---').join(' | ') + ' |';
+          result = indent + '[TABLE]\n' + rows.join('\n' + indent) + '\n' + indent + sep + '\n';
+        }
+      }
+
+      return result;
+    }
+
+    const text = processElement(clone, 0);
+    return text
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .filter((line) => line.length > 0 || line.includes('|'))
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  // ========== ТРАНСФОРМАЦИЯ КОДА ==========
+  function transformCode(inputText) {
+    const lines = inputText.split('\n');
+    const result = [];
+    let inImportSection = false;
+    let importLines = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+
+      if (line.startsWith('[DIV]')) {
+        const rest = line.substring(5).trim();
+        if (rest.startsWith('import')) {
+          inImportSection = true;
+          let importStmt = rest;
+          for (let j = i + 1; j < lines.length; j++) {
+            const next = lines[j].trim();
+            if (next && !next.startsWith('[DIV]')) {
+              importStmt += ' ' + next;
+              i = j;
+            } else break;
+          }
+          importLines.push(importStmt);
+        } else if (rest) {
+          if (inImportSection && importLines.length > 0) {
+            result.push(...importLines.map((l) => '        ' + l + ';'));
+            result.push('');
+            importLines = [];
+            inImportSection = false;
+          }
+          let codeLine = rest;
+          for (let j = i + 1; j < lines.length; j++) {
+            const next = lines[j].trim();
+            if (next && !next.startsWith('[DIV]')) {
+              codeLine += ' ' + next;
+              i = j;
+            } else break;
+          }
+          result.push('        ' + codeLine);
+        }
+      } else if (inImportSection && line.startsWith('import')) {
+        let importStmt = line;
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j].trim();
+          if (next && !next.startsWith('[DIV]')) {
+            importStmt += ' ' + next;
+            i = j;
+          } else break;
+        }
+        importLines.push(importStmt);
+      } else {
+        if (inImportSection && importLines.length > 0) {
+          result.push(...importLines.map((l) => '        ' + l + ';'));
+          result.push('');
+          importLines = [];
+          inImportSection = false;
+        }
+        let codeLine = line;
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j].trim();
+          if (next && !next.startsWith('[DIV]')) {
+            codeLine += ' ' + next;
+            i = j;
+          } else break;
+        }
+        result.push('        ' + codeLine);
+      }
+    }
+
+    if (importLines.length > 0) {
+      result.push(...importLines.map((l) => '        ' + l + ';'));
+    }
+
+    return result.join('\n');
+  }
+
+  // ========== ГОРЯЧИЕ КЛАВИШИ ==========
+  class HotkeyManager {
+    constructor() {
+      this.keySequence = [];
+      this.maxSequenceTime = 1000;
+
+      this.copyCombinations = new Set([
+        'qw', 'qц', 'йw', 'йц', 'QW', 'QЦ', 'ЙW', 'ЙЦ',
+        'qW', 'qЦ', 'йW', 'йЦ', 'Qw', 'Qц', 'Йw', 'Йц'
+      ]);
+
+      this.elementSelectionKeys = new Set(['r', 'R', 'к', 'К']);
+      this.copyBlockKeys = new Set(['t', 'T', 'е', 'Е']);
+
+      this.onKeyDown = this.handleKeyDown.bind(this);
+      document.addEventListener('keydown', this.onKeyDown);
+    }
+
+    handleKeyDown(event) {
+      if (!settings.enabled) return;
+      if (this.isInputField(event.target)) return;
+
+      const key = event.key;
+
+      // R / К — режим выбора элемента
+      if (this.elementSelectionKeys.has(key)) {
+        event.preventDefault();
+        event.stopPropagation();
+        startElementSelection();
+        return;
+      }
+
+      // T / Е — копирование блоков
+      if (this.copyBlockKeys.has(key)) {
+        event.preventDefault();
+        event.stopPropagation();
+        copyBlocks();
+        return;
+      }
+
+      // Q + W — комбинация
+      this.keySequence.push({ key: key, time: Date.now() });
+      this.cleanOldKeys();
+
+      if (this.keySequence.length >= 2) {
+        const lastTwo = this.keySequence.slice(-2);
+        const combination = lastTwo.map((k) => k.key).join('');
+
+        if (this.copyCombinations.has(combination)) {
+          event.preventDefault();
+          event.stopPropagation();
+          copyBlocks();
+          this.keySequence = [];
+        }
+      }
+    }
+
+    cleanOldKeys() {
+      const now = Date.now();
+      this.keySequence = this.keySequence.filter((k) => now - k.time < this.maxSequenceTime);
+    }
+
+    isInputField(element) {
+      if (!element || !element.tagName) return false;
+      return (
+        element.tagName === 'INPUT' ||
+        element.tagName === 'TEXTAREA' ||
+        element.tagName === 'SELECT' ||
+        element.isContentEditable ||
+        element.getAttribute('role') === 'textbox'
+      );
+    }
+  }
+
+  // ========== ИНИЦИАЛИЗАЦИЯ ==========
+  function initializeExtension() {
+    loadSettings(() => {
+      window.multiBlockHotkeyManager = new HotkeyManager();
+      if (settings.enabled) {
+        console.log('🚀 Multi-Block Text Copier готов к работе');
+        printHotkeys();
+      } else {
+        console.log('ℹ️ Multi-Block Text Copier выключен. Включите через иконку расширения.');
+      }
+    });
+  }
+
+  // ========== СООБЩЕНИЯ ОТ BACKGROUND ==========
+  chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request && request.action === 'copyBlocks') {
+      if (!settings.enabled) {
+        console.log('ℹ️ Команда copyBlocks проигнорирована — плагин выключен.');
+        sendResponse({ status: 'disabled' });
+        return;
+      }
+      copyBlocks();
+      sendResponse({ status: 'copying' });
+    }
+  });
+
+  // ========== ЗАПУСК ==========
+  initializeExtension();
+
+  // Экспорт для отладки из консоли
+  window.multiBlockCopyBlocks = copyBlocks;
+  window.multiBlockStartSelection = startElementSelection;
+  window.multiBlockStopSelection = stopElementSelection;
+})();
