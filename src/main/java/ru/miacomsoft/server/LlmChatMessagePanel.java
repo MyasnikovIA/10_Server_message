@@ -1,5 +1,6 @@
 package ru.miacomsoft.server;
 
+import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.text.html.HTMLEditorKit;
@@ -13,7 +14,6 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.function.Consumer;
-import javax.imageio.ImageIO;
 
 /**
  * Панель одного сообщения в чате LLM (USER / ASSISTANT).
@@ -24,8 +24,6 @@ import javax.imageio.ImageIO;
  *
  * Для сообщений USER дополнительно можно передать список изображений
  * (base64 PNG/JPEG) — они показываются миниатюрами над текстом.
- *
- * Кнопки «📋 Копировать текст» / «📤 На ВК» расположены внизу карточки.
  */
 public final class LlmChatMessagePanel extends JPanel {
 
@@ -75,7 +73,6 @@ public final class LlmChatMessagePanel extends JPanel {
                 new EmptyBorder(8, 12, 8, 12)));
         card.setBackground(bgColor());
 
-        // ---- Центральная часть: миниатюры сверху, текст снизу ----
         JPanel centerWrapper = new JPanel(new BorderLayout(0, 6));
         centerWrapper.setOpaque(false);
 
@@ -102,7 +99,6 @@ public final class LlmChatMessagePanel extends JPanel {
 
         card.add(centerWrapper, BorderLayout.CENTER);
 
-        // ---- Нижняя панель действий ----
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
         actions.setOpaque(false);
         actions.setBorder(new EmptyBorder(6, 0, 0, 0));
@@ -134,19 +130,13 @@ public final class LlmChatMessagePanel extends JPanel {
         sendAllToVkBtn.setVisible(vkSender != null);
 
         card.add(actions, BorderLayout.SOUTH);
-
         add(card, BorderLayout.CENTER);
 
         updateView();
     }
 
-    public Role getRole() {
-        return role;
-    }
-
-    public String getText() {
-        return content.toString();
-    }
+    public Role getRole() { return role; }
+    public String getText() { return content.toString(); }
 
     public void setText(String text) {
         content.setLength(0);
@@ -168,9 +158,7 @@ public final class LlmChatMessagePanel extends JPanel {
         try {
             String clean = base64 == null ? "" : base64.trim();
             int comma = clean.indexOf(',');
-            if (clean.startsWith("data:") && comma > 0) {
-                clean = clean.substring(comma + 1);
-            }
+            if (clean.startsWith("data:") && comma > 0) clean = clean.substring(comma + 1);
             byte[] bytes = Base64.getDecoder().decode(clean);
             BufferedImage img = ImageIO.read(new ByteArrayInputStream(bytes));
             if (img == null) return null;
@@ -201,15 +189,13 @@ public final class LlmChatMessagePanel extends JPanel {
             lbl.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             lbl.setToolTipText("Нажмите, чтобы открыть изображение (" + w + "×" + h + ")");
             lbl.addMouseListener(new MouseAdapter() {
-                @Override
-                public void mouseClicked(MouseEvent e) {
+                @Override public void mouseClicked(MouseEvent e) {
                     showImageDialog(fullIcon, w, h);
                 }
             });
             return lbl;
         } catch (Exception ex) {
-            System.err.println("LlmChatMessagePanel: ошибка декодирования изображения: "
-                    + ex.getMessage());
+            System.err.println("LlmChatMessagePanel: ошибка декодирования изображения: " + ex.getMessage());
             return null;
         }
     }
@@ -217,9 +203,7 @@ public final class LlmChatMessagePanel extends JPanel {
     private void showImageDialog(ImageIcon fullIcon, int w, int h) {
         JLabel label = new JLabel(fullIcon);
         JScrollPane scroll = new JScrollPane(label);
-        scroll.setPreferredSize(new Dimension(
-                Math.min(w + 40, 1000),
-                Math.min(h + 40, 700)));
+        scroll.setPreferredSize(new Dimension(Math.min(w + 40, 1000), Math.min(h + 40, 700)));
 
         JDialog dlg = new JDialog(SwingUtilities.getWindowAncestor(this),
                 "Изображение " + w + "×" + h, Dialog.ModalityType.MODELESS);
@@ -235,16 +219,12 @@ public final class LlmChatMessagePanel extends JPanel {
     // ============================================================
 
     private Color bgColor() {
-        if (role == Role.USER) {
-            return new Color(225, 238, 255);
-        }
+        if (role == Role.USER) return new Color(225, 238, 255);
         return new Color(246, 246, 246);
     }
 
     private Color borderColor() {
-        if (role == Role.USER) {
-            return new Color(170, 200, 240);
-        }
+        if (role == Role.USER) return new Color(170, 200, 240);
         return new Color(210, 210, 210);
     }
 
@@ -265,11 +245,8 @@ public final class LlmChatMessagePanel extends JPanel {
             for (int i = 0; i < segments.size(); i++) {
                 Segment seg = segments.get(i);
                 JComponent comp = lastComponents.get(i);
-                if (seg.isCode) {
-                    updateCodeComponent(comp, seg);
-                } else {
-                    updateTextComponent(comp, seg);
-                }
+                if (seg.isCode) updateCodeComponent(comp, seg);
+                else updateTextComponent(comp, seg);
             }
         } else {
             contentPanel.removeAll();
@@ -323,11 +300,12 @@ public final class LlmChatMessagePanel extends JPanel {
     private void updateTextComponent(JComponent comp, Segment seg) {
         if (!(comp instanceof JTextPane)) return;
         JTextPane tp = (JTextPane) comp;
-        String align = role == Role.USER ? "text-align: right;" : "text-align: left;";
         String html = "<html><head><style>"
-                + "body { font-family: sans-serif; margin: 0; padding: 0; " + align + " }"
-                + "p { margin: 4px 0; }"
-                + "h1,h2,h3 { margin: 8px 0 4px 0; }"
+                + "body { font-family: sans-serif; margin: 0; padding: 0; text-align: left; }"
+                + "p { margin: 2px 0; }"
+                + "ul, ol { margin: 2px 0 2px 18px; padding: 0; }"
+                + "li { margin: 1px 0; }"
+                + "h1,h2,h3 { margin: 6px 0 2px 0; }"
                 + "code { background-color: #f0f0f0; padding: 1px 3px; font-family: monospace; }"
                 + "</style></head><body>"
                 + renderMarkdownText(seg.text)
@@ -335,8 +313,6 @@ public final class LlmChatMessagePanel extends JPanel {
         tp.setText(html);
         tp.setCaretPosition(0);
     }
-
-    // ---- Блок кода ----
 
     private JComponent createCodeBlockComponent(Segment seg) {
         JPanel panel = new JPanel(new BorderLayout(0, 2));
@@ -381,7 +357,6 @@ public final class LlmChatMessagePanel extends JPanel {
         headerButtons.add(sendCodeToVkBtn);
 
         header.add(headerButtons, BorderLayout.EAST);
-
         panel.add(header, BorderLayout.NORTH);
 
         JTextPane codePane = createTextPane();
@@ -439,9 +414,7 @@ public final class LlmChatMessagePanel extends JPanel {
             this.lang = lang == null ? "" : lang;
         }
 
-        Segment copy() {
-            return new Segment(isCode, text, lang);
-        }
+        Segment copy() { return new Segment(isCode, text, lang); }
     }
 
     private List<Segment> parseSegments(String md) {
@@ -460,9 +433,7 @@ public final class LlmChatMessagePanel extends JPanel {
                 if (!inCode) {
                     if (textBuf.length() > 0) {
                         String t = textBuf.toString();
-                        if (!t.trim().isEmpty()) {
-                            result.add(new Segment(false, t, ""));
-                        }
+                        if (!t.trim().isEmpty()) result.add(new Segment(false, t, ""));
                         textBuf.setLength(0);
                     }
                     inCode = true;
@@ -490,15 +461,13 @@ public final class LlmChatMessagePanel extends JPanel {
                     codeBuf == null ? "" : codeBuf.toString(), codeLang));
         } else if (textBuf.length() > 0) {
             String t = textBuf.toString();
-            if (!t.trim().isEmpty()) {
-                result.add(new Segment(false, t, ""));
-            }
+            if (!t.trim().isEmpty()) result.add(new Segment(false, t, ""));
         }
         return result;
     }
 
     // ============================================================
-    //  Markdown для текстовых сегментов
+    //  Markdown для текстовых сегментов (Java-совместимый)
     // ============================================================
 
     private static String renderMarkdownText(String md) {
@@ -507,19 +476,50 @@ public final class LlmChatMessagePanel extends JPanel {
         StringBuilder out = new StringBuilder();
         String[] lines = md.split("\n", -1);
 
-        for (String line : lines) {
-            if (line.startsWith("### ")) {
-                out.append("<h3>").append(formatInline(line.substring(4))).append("</h3>");
-            } else if (line.startsWith("## ")) {
-                out.append("<h2>").append(formatInline(line.substring(3))).append("</h2>");
-            } else if (line.startsWith("# ")) {
-                out.append("<h1>").append(formatInline(line.substring(2))).append("</h1>");
-            } else if (line.trim().isEmpty()) {
-                out.append("<br>");
+        boolean inUl = false;
+        boolean inOl = false;
+
+        for (String rawLine : lines) {
+            String trimmed = rawLine.trim();
+
+            if (trimmed.isEmpty()) {
+                if (inUl) { out.append("</ul>"); inUl = false; }
+                if (inOl) { out.append("</ol>"); inOl = false; }
+                continue;
+            }
+
+            if (trimmed.startsWith("### ")) {
+                if (inUl) { out.append("</ul>"); inUl = false; }
+                if (inOl) { out.append("</ol>"); inOl = false; }
+                out.append("<h3>").append(formatInline(trimmed.substring(4))).append("</h3>");
+            } else if (trimmed.startsWith("## ")) {
+                if (inUl) { out.append("</ul>"); inUl = false; }
+                if (inOl) { out.append("</ol>"); inOl = false; }
+                out.append("<h2>").append(formatInline(trimmed.substring(3))).append("</h2>");
+            } else if (trimmed.startsWith("# ")) {
+                if (inUl) { out.append("</ul>"); inUl = false; }
+                if (inOl) { out.append("</ol>"); inOl = false; }
+                out.append("<h1>").append(formatInline(trimmed.substring(2))).append("</h1>");
+            } else if (trimmed.startsWith("• ") || trimmed.startsWith("- ")) {
+                if (inOl) { out.append("</ol>"); inOl = false; }
+                if (!inUl) { out.append("<ul>"); inUl = true; }
+                String itemText = trimmed.substring(2);
+                out.append("<li>").append(formatInline(itemText)).append("</li>");
+            } else if (trimmed.matches("^\\d+\\.\\s.*")) {
+                if (inUl) { out.append("</ul>"); inUl = false; }
+                if (!inOl) { out.append("<ol>"); inOl = true; }
+                String itemText = trimmed.replaceFirst("^\\d+\\.\\s*", "");
+                out.append("<li>").append(formatInline(itemText)).append("</li>");
             } else {
-                out.append("<p>").append(formatInline(line)).append("</p>");
+                if (inUl) { out.append("</ul>"); inUl = false; }
+                if (inOl) { out.append("</ol>"); inOl = false; }
+                out.append("<p>").append(formatInline(trimmed)).append("</p>");
             }
         }
+
+        if (inUl) out.append("</ul>");
+        if (inOl) out.append("</ol>");
+
         return out.toString();
     }
 
@@ -543,10 +543,7 @@ public final class LlmChatMessagePanel extends JPanel {
         String[] lines = md.split("\n", -1);
         boolean inCode = false;
         for (String line : lines) {
-            if (line.trim().startsWith("```")) {
-                inCode = !inCode;
-                continue;
-            }
+            if (line.trim().startsWith("```")) { inCode = !inCode; continue; }
             if (!inCode) out.append(line).append("\n");
         }
         return out.toString().trim();

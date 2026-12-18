@@ -20,17 +20,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Потоковый клиент Ollama /api/chat (stream=true) + утилиты:
- *   • /api/tags — список моделей (включая размер в байтах);
- *   • /api/show — capabilities модели (txt / img / emb / tools);
- *   • /api/generate — ping / keep-alive.
- *
- * Поддерживает:
- *   • chatStream(...)                    — одиночный запрос без истории;
- *   • chatStreamWithHistory(...)         — чат с историей сообщений;
- *   • ChatMessage с полем images         — base64-изображения (для vision-моделей).
- */
 public final class OllamaClient {
 
     public interface Callbacks {
@@ -39,15 +28,6 @@ public final class OllamaClient {
         void onError(Throwable error);
     }
 
-    /**
-     * Информация о возможностях и размере модели Ollama.
-     *
-     *   txt   — генерирует/понимает текст (completion / chat);
-     *   img   — обрабатывает изображения (vision);
-     *   emb   — модель эмбеддингов (embedding, обычно без chat);
-     *   tools — поддерживает tool calling;
-     *   sizeBytes — размер модели на диске (из /api/tags).
-     */
     public static final class ModelInfo {
         public final String name;
         public final boolean txt;
@@ -70,15 +50,10 @@ public final class OllamaClient {
             this.sizeBytes = Math.max(0L, sizeBytes);
         }
 
-        public long getSizeBytes() {
-            return sizeBytes;
-        }
+        public long getSizeBytes() { return sizeBytes; }
 
-        public void setSizeBytes(long sizeBytes) {
-            this.sizeBytes = Math.max(0L, sizeBytes);
-        }
+        public void setSizeBytes(long sizeBytes) { this.sizeBytes = Math.max(0L, sizeBytes); }
 
-        /** Короткие теги для показа в статусной строке: "txt, img, tools". */
         public String shortTags() {
             List<String> parts = new ArrayList<>();
             if (txt) parts.add("txt");
@@ -89,7 +64,6 @@ public final class OllamaClient {
             return String.join(", ", parts);
         }
 
-        /** Человекочитаемый размер: "18.5 GB", "512.0 MB", "0 B". */
         public String sizeHuman() {
             if (sizeBytes <= 0) return "";
             double v = sizeBytes;
@@ -99,30 +73,20 @@ public final class OllamaClient {
                 v /= 1024;
                 i++;
             }
-            if (i == 0) {
-                return String.format(Locale.US, "%d %s", (long) v, units[i]);
-            }
+            if (i == 0) return String.format(Locale.US, "%d %s", (long) v, units[i]);
             return String.format(Locale.US, "%.1f %s", v, units[i]);
         }
 
-        /** Строка для выпадающего списка:
-         *  "qwen3-coder:30b   [txt, tools]   18.5 GB". */
         public String displayName() {
             StringBuilder sb = new StringBuilder();
             sb.append(name).append("   [").append(shortTags()).append("]");
-            if (sizeBytes > 0) {
-                sb.append("   ").append(sizeHuman());
-            }
+            if (sizeBytes > 0) sb.append("   ").append(sizeHuman());
             return sb.toString();
         }
 
-        @Override
-        public String toString() {
-            return displayName();
-        }
+        @Override public String toString() { return displayName(); }
     }
 
-    /** Сообщение чата для передачи истории в /api/chat. */
     public static final class ChatMessage {
         public final String role;
         public final String content;
@@ -140,7 +104,6 @@ public final class OllamaClient {
         }
     }
 
-    // Кеш: ключ = normalizedUrl + "|" + modelName
     private static final Map<String, ModelInfo> MODEL_CACHE = new ConcurrentHashMap<>();
 
     private volatile boolean cancelled = false;
@@ -150,7 +113,9 @@ public final class OllamaClient {
     private final HttpClient http;
 
     public OllamaClient() {
+        // ВАЖНО: HTTP_1_1 — иначе Ollama часто рвёт HTTP/2 upgrade на стриме ("closed")
         this.http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
     }
@@ -170,10 +135,6 @@ public final class OllamaClient {
         if (t != null) t.interrupt();
     }
 
-    // ============================================================
-    //  Список моделей + capabilities + размер
-    // ============================================================
-
     private static String normalizeUrl(String baseUrl) {
         if (baseUrl == null) return "";
         String url = baseUrl.trim();
@@ -190,9 +151,6 @@ public final class OllamaClient {
         return MODEL_CACHE.get(cacheKey(baseUrl, modelName));
     }
 
-    /**
-     * Возвращает список имён моделей (совместимость со старым кодом).
-     */
     public static List<String> listModels(String baseUrl) throws IOException, InterruptedException {
         List<ModelInfo> infos = listModelInfos(baseUrl);
         List<String> names = new ArrayList<>(infos.size());
@@ -200,10 +158,6 @@ public final class OllamaClient {
         return names;
     }
 
-    /**
-     * Возвращает список моделей с их возможностями (txt / img / emb / tools)
-     * и размером.
-     */
     public static List<ModelInfo> listModelInfos(String baseUrl)
             throws IOException, InterruptedException {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
@@ -213,6 +167,7 @@ public final class OllamaClient {
         String tagsUrl = base + "/api/tags";
 
         HttpClient c = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
 
@@ -258,7 +213,6 @@ public final class OllamaClient {
                     MODEL_CACHE.put(cacheKey(baseUrl, name), info);
                 }
             } catch (Exception ex) {
-                // Если /api/show почему-то недоступен — fallback по /api/tags
                 JSONObject tagObj = detailsByModel.get(name);
                 info = buildHeuristicInfo(name, tagObj, size);
                 MODEL_CACHE.put(cacheKey(baseUrl, name), info);
@@ -268,10 +222,6 @@ public final class OllamaClient {
         return result;
     }
 
-    /**
-     * Запрашивает /api/show для одной модели и возвращает ModelInfo.
-     * Результат кешируется (размер из /api/tags может быть проставлен позже).
-     */
     public static ModelInfo fetchModelInfo(String baseUrl, String modelName)
             throws IOException, InterruptedException {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
@@ -293,6 +243,7 @@ public final class OllamaClient {
         body.put("model", modelName.trim());
 
         HttpClient c = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(3))
                 .build();
 
@@ -325,12 +276,6 @@ public final class OllamaClient {
         return info;
     }
 
-    /**
-     * Разбор ответа /api/show.
-     *
-     * Современный Ollama отдаёт массив "capabilities": ["completion","vision","tools",...].
-     * Если массива нет — используем эвристику по details.families / имени.
-     */
     private static ModelInfo parseCapabilitiesFromShow(String modelName,
                                                        JSONObject obj,
                                                        long sizeBytes) {
@@ -348,36 +293,26 @@ public final class OllamaClient {
                     case "completion":
                     case "chat":
                     case "generate":
-                        txt = true;
-                        break;
+                        txt = true; break;
                     case "vision":
                     case "image":
                     case "images":
-                        img = true;
-                        break;
+                        img = true; break;
                     case "embedding":
                     case "embed":
                     case "embeddings":
-                        emb = true;
-                        break;
+                        emb = true; break;
                     case "tools":
                     case "tool":
-                        tools = true;
-                        break;
+                        tools = true; break;
                     default:
                         break;
                 }
             }
-
-            if (img && !txt && !emb) {
-                txt = true;
-            }
-            if (!txt && !img && !emb) {
-                txt = true;
-            }
+            if (img && !txt && !emb) txt = true;
+            if (!txt && !img && !emb) txt = true;
             return new ModelInfo(modelName, txt, img, emb, tools, sizeBytes);
         }
-
         return buildHeuristicInfo(modelName, obj, sizeBytes);
     }
 
@@ -385,7 +320,6 @@ public final class OllamaClient {
                                                 JSONObject showOrTagObj,
                                                 long sizeBytes) {
         String lowerName = modelName == null ? "" : modelName.toLowerCase();
-
         String lowerFamilies = "";
         if (showOrTagObj != null) {
             JSONObject details = showOrTagObj.optJSONObject("details");
@@ -402,15 +336,11 @@ public final class OllamaClient {
                 lowerFamilies = sb.toString();
             }
         }
-
         boolean emb = isEmbedding(lowerName, lowerFamilies);
         boolean img = !emb && isVision(lowerName, lowerFamilies);
         boolean txt = !emb;
         boolean tools = false;
-
-        if (!txt && !img && !emb) {
-            txt = true;
-        }
+        if (!txt && !img && !emb) txt = true;
         return new ModelInfo(modelName, txt, img, emb, tools, sizeBytes);
     }
 
@@ -441,10 +371,6 @@ public final class OllamaClient {
         return false;
     }
 
-    // ============================================================
-    //  Ping: загрузка модели в память + удержание (keep_alive=-1)
-    // ============================================================
-
     public void ping(String baseUrl, String model, Callbacks cb) {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
             cb.onError(new IllegalArgumentException("Ollama URL не задан"));
@@ -459,7 +385,6 @@ public final class OllamaClient {
         worker = new Thread(() -> {
             try {
                 String url = normalizeUrl(baseUrl) + "/api/generate";
-
                 JSONObject body = new JSONObject();
                 body.put("model", model.trim());
                 body.put("keep_alive", -1);
@@ -489,18 +414,10 @@ public final class OllamaClient {
         worker.start();
     }
 
-    // ============================================================
-    //  Чат-стрим (без истории — для перефразирования)
-    // ============================================================
-
     public void chatStream(String baseUrl, String model, String systemPrompt,
                            String userPrompt, Callbacks cb) {
         chatStreamWithHistory(baseUrl, model, systemPrompt, null, userPrompt, null, cb);
     }
-
-    // ============================================================
-    //  Чат-стрим с историей (для диалога)
-    // ============================================================
 
     public void chatStreamWithHistory(String baseUrl, String model, String systemPrompt,
                                       List<ChatMessage> history,
@@ -528,11 +445,8 @@ public final class OllamaClient {
         }
 
         cancelled = false;
-
-        final List<ChatMessage> histCopy = history == null
-                ? null : new ArrayList<>(history);
-        final List<String> imagesCopy = userImages == null
-                ? null : new ArrayList<>(userImages);
+        final List<ChatMessage> histCopy = history == null ? null : new ArrayList<>(history);
+        final List<String> imagesCopy = userImages == null ? null : new ArrayList<>(userImages);
 
         worker = new Thread(() -> runChat(baseUrl, model, systemPrompt,
                 histCopy, userPrompt, imagesCopy, cb), "ollama-chat-worker");
@@ -546,7 +460,6 @@ public final class OllamaClient {
         StringBuilder full = new StringBuilder();
         InputStream is = null;
         BufferedReader reader = null;
-        boolean cancelledLocally = false;
 
         try {
             String url = normalizeUrl(baseUrl) + "/api/chat";
@@ -581,12 +494,11 @@ public final class OllamaClient {
                 userMsg.put("images", new JSONArray(userImages));
             }
             messages.put(userMsg);
-
             body.put("messages", messages);
 
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(300))
+                    .timeout(Duration.ofSeconds(600))
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/x-ndjson")
                     .POST(HttpRequest.BodyPublishers.ofString(
@@ -609,10 +521,7 @@ public final class OllamaClient {
 
             String line;
             while ((line = reader.readLine()) != null) {
-                if (cancelled) {
-                    cancelledLocally = true;
-                    break;
-                }
+                if (cancelled) break;
                 line = line.trim();
                 if (line.isEmpty()) continue;
 
@@ -637,9 +546,7 @@ public final class OllamaClient {
                     }
                 }
 
-                if (obj.optBoolean("done", false)) {
-                    break;
-                }
+                if (obj.optBoolean("done", false)) break;
             }
 
             cb.onDone(full.toString());
@@ -650,7 +557,17 @@ public final class OllamaClient {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
             if (cancelled) cb.onDone(full.toString());
-            else cb.onError(t);
+            else {
+                String m = t.getMessage() == null ? t.toString() : t.getMessage();
+                if ("closed".equalsIgnoreCase(m)) {
+                    cb.onError(new IOException(
+                            "Соединение с Ollama закрыто (closed). Проверьте: " +
+                                    "модель поддерживает изображения, хватает ли памяти, " +
+                                    "и используется ли HTTP/1.1 (уже включено).", t));
+                } else {
+                    cb.onError(t);
+                }
+            }
         } finally {
             try { if (reader != null) reader.close(); } catch (Exception ignored) {}
             try { if (is != null) is.close(); } catch (Exception ignored) {}
