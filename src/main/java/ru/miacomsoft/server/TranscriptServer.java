@@ -3,6 +3,7 @@ package ru.miacomsoft.server;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
@@ -620,8 +621,9 @@ public class TranscriptServer {
             boolean isPartial    = message.startsWith("[PARTIAL]");
             boolean isRecognized = message.startsWith("[RECOGNIZED]");
             boolean isImage      = message.startsWith("[IMAGE]");
+            boolean isRich       = message.startsWith("[RICH]");
 
-            if (!isPartial && !isRecognized && !isImage) {
+            if (!isPartial && !isRecognized && !isImage && !isRich) {
                 return "ERROR: Unknown message type";
             }
 
@@ -633,6 +635,10 @@ public class TranscriptServer {
 
             ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
             session.updateActivity();
+
+            if (isRich) {
+                return handleRich(clientName, text, timestamp);
+            }
 
             if (isImage) {
                 return handleImage(clientName, text, timestamp);
@@ -674,17 +680,12 @@ public class TranscriptServer {
     }
 
     // ============================================================
-    //  Обработка изображений
+    //  Обработка одиночного изображения (скриншот выделенной области)
     // ============================================================
 
     private String handleImage(String clientName, String base64, String timestamp) {
         try {
-            String clean = base64 == null ? "" : base64.trim();
-            // На случай префикса data:image/png;base64,
-            int comma = clean.indexOf(',');
-            if (clean.startsWith("data:") && comma > 0) {
-                clean = clean.substring(comma + 1);
-            }
+            String clean = stripDataUrlPrefix(base64);
 
             byte[] bytes = Base64.getDecoder().decode(clean);
             if (bytes.length == 0) {
@@ -722,14 +723,105 @@ public class TranscriptServer {
         }
     }
 
+    // ============================================================
+    //  Обработка rich-сообщения: текст + прикреплённые картинки
+    // ============================================================
+
+    private String handleRich(String clientName, String jsonText, String timestamp) {
+        try {
+            JSONObject obj = new JSONObject(jsonText);
+            String text = obj.optString("text", "");
+            JSONArray imagesArr = obj.optJSONArray("images");
+
+            List<TranscriptEntry.AttachedImage> attached = new ArrayList<>();
+            int savedCount = 0;
+
+            if (imagesArr != null && imagesArr.length() > 0) {
+                Files.createDirectories(IMAGES_DIR);
+
+                String safeClient = clientName.replaceAll("[^A-Za-z0-9._-]", "_");
+                String safeTs = timestamp.replace(':', '-');
+
+                for (int i = 0; i < imagesArr.length(); i++) {
+                    JSONObject imgObj = imagesArr.optJSONObject(i);
+                    if (imgObj == null) continue;
+
+                    String imgId = imgObj.optString("id", "IMG_" + (i + 1));
+                    String alt = imgObj.optString("alt", "");
+                    String base64 = stripDataUrlPrefix(imgObj.optString("base64", ""));
+                    int declaredW = imgObj.optInt("width", 0);
+                    int declaredH = imgObj.optInt("height", 0);
+
+                    if (base64.isEmpty()) continue;
+
+                    byte[] bytes;
+                    try {
+                        bytes = Base64.getDecoder().decode(base64);
+                    } catch (Exception decEx) {
+                        System.err.println("handleRich: ошибка base64 для " + imgId + ": "
+                                + decEx.getMessage());
+                        continue;
+                    }
+                    if (bytes.length == 0) continue;
+
+                    String safeImgId = imgId.replaceAll("[^A-Za-z0-9._-]", "_");
+                    String fileName = "rich_" + safeTs + "_" + safeClient + "_"
+                            + safeImgId + "_" + UUID.randomUUID() + ".png";
+                    Path file = IMAGES_DIR.resolve(fileName);
+                    Files.write(file, bytes,
+                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+
+                    int w = declaredW;
+                    int h = declaredH;
+                    if (w <= 0 || h <= 0) {
+                        int[] dims = readPngDimensions(bytes);
+                        if (dims != null) {
+                            w = dims[0];
+                            h = dims[1];
+                        }
+                    }
+
+                    attached.add(new TranscriptEntry.AttachedImage(
+                            imgId, alt, base64,
+                            file.toAbsolutePath().toString(), w, h));
+                    savedCount++;
+                }
+            }
+
+            TranscriptEntry entry = new TranscriptEntry(text, timestamp, attached);
+
+            ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
+            session.updateActivity();
+
+            if (gui != null) {
+                gui.addFinalTextWithEntry(clientName, entry);
+            }
+            notifyFinalEntry(clientName, entry);
+
+            return "OK: Rich (" + (text != null ? text.length() : 0)
+                    + " chars, " + savedCount + " images)";
+        } catch (Exception e) {
+            System.err.println("Ошибка обработки RICH: " + e.getMessage());
+            e.printStackTrace();
+            return "ERROR: " + e.getMessage();
+        }
+    }
+
+    private static String stripDataUrlPrefix(String base64) {
+        if (base64 == null) return "";
+        String clean = base64.trim();
+        int comma = clean.indexOf(',');
+        if (clean.startsWith("data:") && comma > 0) {
+            clean = clean.substring(comma + 1);
+        }
+        return clean;
+    }
+
     /**
      * Чтение ширины/высоты из PNG-заголовка (IHDR).
-     * PNG signature: 8 байт, затем 4 байта длины (13), 4 байта "IHDR",
-     * затем 4 байта width, 4 байта height (big-endian).
      */
     private static int[] readPngDimensions(byte[] bytes) {
         if (bytes == null || bytes.length < 24) return null;
-        // Проверка сигнатуры PNG: 89 50 4E 47 0D 0A 1A 0A
         if ((bytes[0] & 0xFF) != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G') {
             return null;
         }

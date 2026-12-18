@@ -45,6 +45,9 @@ public final class LlmPanel extends JPanel {
     private static final int ENTRY_THUMB_MAX_W = 300;
     private static final int ENTRY_THUMB_MAX_H = 200;
 
+    private static final int ATTACHED_THUMB_MAX_W = 220;
+    private static final int ATTACHED_THUMB_MAX_H = 160;
+
     private final TranscriptServer server;
 
     // ---- Озвучка ----
@@ -78,6 +81,7 @@ public final class LlmPanel extends JPanel {
     private final List<EntryRow> entryRows = new ArrayList<>();
     private final List<EntryRow> selectionOrder = new ArrayList<>();
     private final Map<String, ImageIcon> imageThumbCache = new HashMap<>();
+    private final Map<String, ImageIcon> attachedThumbCache = new HashMap<>();
 
     // ---- Правая панель (чат) ----
     private JPanel chatMessagesPanel;
@@ -569,7 +573,11 @@ public final class LlmPanel extends JPanel {
         selectionOrder.remove(row);
         entryRows.remove(row);
         entriesPanel.remove(row);
-        if (row.entry != null) imageThumbCache.remove(row.entry.getId());
+        if (row.entry != null) {
+            imageThumbCache.remove(row.entry.getId());
+            // удаляем кеш вложенных миниатюр
+            attachedThumbCache.keySet().removeIf(k -> k.startsWith(row.entry.getId() + "|"));
+        }
         entriesPanel.revalidate();
         entriesPanel.repaint();
     }
@@ -620,6 +628,7 @@ public final class LlmPanel extends JPanel {
         entryRows.clear();
         selectionOrder.clear();
         imageThumbCache.clear();
+        attachedThumbCache.clear();
         entriesPanel.removeAll();
         entriesPanel.revalidate();
         entriesPanel.repaint();
@@ -823,11 +832,11 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Перефразирование (только для текстовых записей)
+    //  Перефразирование (только для чисто текстовых записей)
     // ============================================================
 
     private void rephraseSingle(EntryRow row) {
-        if (row == null || row.isRephrasing() || row.entry.isImage()) return;
+        if (row == null || row.isRephrasing() || row.entry.hasAnyImages()) return;
 
         if (row.entry.isSentToLlm()) {
             int confirm = JOptionPane.showConfirmDialog(this,
@@ -848,7 +857,7 @@ public final class LlmPanel extends JPanel {
         for (EntryRow r : selectionOrder) {
             if (r != null && entryRows.contains(r)
                     && !r.entry.isSentToLlm()
-                    && !r.entry.isImage()) {
+                    && !r.entry.hasAnyImages()) {
                 selected.add(r);
             }
         }
@@ -856,7 +865,7 @@ public final class LlmPanel extends JPanel {
             JOptionPane.showMessageDialog(this,
                     "Выберите минимум 2 текстовых сообщения (чекбоксом или кликом по тексту), "
                             + "чтобы объединить их и перефразировать. "
-                            + "Изображения не участвуют в перефразировании.",
+                            + "Сообщения с изображениями не участвуют в перефразировании.",
                     "Информация", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -939,7 +948,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Вложения в чат
+    //  Вложения в чат (ручные)
     // ============================================================
 
     private static final class ChatAttachment {
@@ -1032,7 +1041,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Отправка в LLM (ЧАТ С ИСТОРИЕЙ + ИЗОБРАЖЕНИЯ)
+    //  Отправка в LLM (текст + изображения, включая rich)
     // ============================================================
 
     private void sendSelectedToLlm() {
@@ -1064,24 +1073,45 @@ public final class LlmPanel extends JPanel {
         int imgCount = 0;
 
         for (EntryRow r : selected) {
-            if (r.entry.isImage()) {
-                if (r.entry.getImageBase64() != null && !r.entry.getImageBase64().isEmpty()) {
-                    images.add(r.entry.getImageBase64());
+            TranscriptEntry e = r.entry;
+
+            if (e.isImage()) {
+                // Одиночное изображение (скриншот области)
+                if (e.getImageBase64() != null && !e.getImageBase64().isEmpty()) {
+                    images.add(e.getImageBase64());
                     imgCount++;
+                    if (display.length() > 0) display.append("\n");
+                    display.append("🖼️ ").append(e.getText());
                 }
-            } else {
+            } else if (e.hasAttachedImages()) {
+                // Rich-запись: структурированный текст + вложенные картинки
                 if (userPrompt.length() > 0) {
                     userPrompt.append("\n\n");
                     display.append("\n\n");
                 }
-                userPrompt.append(r.entry.getText());
-                display.append(r.entry.getText());
-            }
-        }
+                userPrompt.append(e.getText());
+                display.append(e.getText());
 
-        if (imgCount > 0) {
-            if (display.length() > 0) display.append("\n");
-            display.append("🖼️ Изображений: ").append(imgCount);
+                int added = 0;
+                for (String b64 : e.getAllImageBase64()) {
+                    if (b64 != null && !b64.isEmpty()) {
+                        images.add(b64);
+                        added++;
+                        imgCount++;
+                    }
+                }
+                if (added > 0) {
+                    display.append("\n🖼️ Вложений: ").append(added);
+                }
+            } else {
+                // Обычная текстовая запись
+                if (userPrompt.length() > 0) {
+                    userPrompt.append("\n\n");
+                    display.append("\n\n");
+                }
+                userPrompt.append(e.getText());
+                display.append(e.getText());
+            }
         }
 
         if (userPrompt.length() == 0 && images.isEmpty()) {
@@ -1098,7 +1128,8 @@ public final class LlmPanel extends JPanel {
                 display.toString(),
                 includeImages -> {
                     for (EntryRow r : selectedFinal) {
-                        if (r.entry.isImage() && !includeImages) continue;
+                        boolean isPureImg = r.entry.isImage();
+                        if (isPureImg && !includeImages) continue;
                         r.entry.setSentToLlm(true);
                         r.updateSentState();
                     }
@@ -1183,7 +1214,6 @@ public final class LlmPanel extends JPanel {
             return;
         }
 
-        // Кеша нет — запрашиваем /api/show в фоне
         setChatRunning(true);
         responseStatusLabel.setText("⏳ Проверка возможностей модели «" + model + "»…");
         responseStatusLabel.setForeground(new Color(200, 120, 0));
@@ -1257,7 +1287,6 @@ public final class LlmPanel extends JPanel {
             onConfirmed.accept(true);
             sendChatRequest(userText, images, displayText);
         }
-        // "Отмена" — ничего не делаем
     }
 
     private void askUnknownCapabilities(String userText,
@@ -1660,7 +1689,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Загрузка миниатюры для EntryRow
+    //  Загрузка миниатюр для EntryRow
     // ============================================================
 
     private ImageIcon getEntryThumbnail(TranscriptEntry entry) {
@@ -1719,6 +1748,67 @@ public final class LlmPanel extends JPanel {
         } catch (Exception e) {
             System.err.println("LlmPanel: ошибка загрузки изображения (entry="
                     + entry.getId() + "): " + e.getMessage());
+        }
+        return null;
+    }
+
+    private ImageIcon getAttachedThumbnail(TranscriptEntry entry,
+                                           TranscriptEntry.AttachedImage img) {
+        String key = entry.getId() + "|" + img.getId();
+        if (attachedThumbCache.containsKey(key)) {
+            return attachedThumbCache.get(key);
+        }
+
+        Image image = loadAttachedImage(img);
+        if (image == null) {
+            attachedThumbCache.put(key, null);
+            return null;
+        }
+
+        int w = image.getWidth(null);
+        int h = image.getHeight(null);
+        if (w <= 0 || h <= 0) {
+            attachedThumbCache.put(key, null);
+            return null;
+        }
+
+        double scale = Math.min(
+                (double) ATTACHED_THUMB_MAX_W / w,
+                (double) ATTACHED_THUMB_MAX_H / h);
+        if (scale > 1.0) scale = 1.0;
+
+        int dw = Math.max(1, (int) Math.round(w * scale));
+        int dh = Math.max(1, (int) Math.round(h * scale));
+
+        BufferedImage scaled = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = scaled.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.setRenderingHint(RenderingHints.KEY_RENDERING,
+                RenderingHints.VALUE_RENDER_QUALITY);
+        g.drawImage(image, 0, 0, dw, dh, null);
+        g.dispose();
+
+        ImageIcon icon = new ImageIcon(scaled);
+        attachedThumbCache.put(key, icon);
+        return icon;
+    }
+
+    private Image loadAttachedImage(TranscriptEntry.AttachedImage img) {
+        try {
+            if (img.getPath() != null && !img.getPath().isEmpty()) {
+                File f = new File(img.getPath());
+                if (f.exists() && f.isFile()) {
+                    return ImageIO.read(f);
+                }
+            }
+            if (img.getBase64() != null && !img.getBase64().isEmpty()) {
+                byte[] bytes = Base64.getDecoder().decode(img.getBase64());
+                return ImageIO.read(new ByteArrayInputStream(bytes));
+            }
+        } catch (Exception e) {
+            System.err.println("LlmPanel: ошибка загрузки вложенной картинки "
+                    + img.getId() + ": " + e.getMessage());
         }
         return null;
     }
@@ -1782,6 +1872,11 @@ public final class LlmPanel extends JPanel {
                 imgBadge.setFont(new Font("SansSerif", Font.PLAIN, 11));
                 imgBadge.setForeground(new Color(0, 100, 200));
                 leftTop.add(imgBadge);
+            } else if (entry.hasAttachedImages()) {
+                JLabel richBadge = new JLabel("🖼×" + entry.getAttachedImages().size());
+                richBadge.setFont(new Font("SansSerif", Font.PLAIN, 11));
+                richBadge.setForeground(new Color(0, 100, 200));
+                leftTop.add(richBadge);
             }
 
             sentLabel = new JLabel("✓ отправлено");
@@ -1907,6 +2002,67 @@ public final class LlmPanel extends JPanel {
 
                 add(imgWrap, BorderLayout.CENTER);
                 textArea = null;
+            } else if (entry.hasAttachedImages()) {
+                // Rich-запись: структурированный текст + полоса миниатюр вложенных картинок
+                JPanel richWrap = new JPanel(new BorderLayout(5, 5));
+                richWrap.setOpaque(false);
+
+                JTextArea ta = new JTextArea(entry.getText());
+                ta.setFont(new Font("Monospaced", Font.PLAIN, 12));
+                ta.setLineWrap(true);
+                ta.setWrapStyleWord(true);
+                ta.setEditable(false);
+                ta.setOpaque(false);
+                ta.setBorder(BorderFactory.createEmptyBorder(1, 4, 1, 4));
+                ta.setRows(Math.min(14, Math.max(3, entry.getText().split("\n").length + 1)));
+                ta.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                ta.setToolTipText("Клик — выбрать/снять выбор");
+                ta.addMouseListener(toggle);
+
+                JScrollPane textScroll = new JScrollPane(ta);
+                textScroll.setBorder(BorderFactory.createLineBorder(new Color(230, 230, 230)));
+                textScroll.setOpaque(false);
+                textScroll.getViewport().setOpaque(false);
+                textScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+                richWrap.add(textScroll, BorderLayout.CENTER);
+
+                JPanel thumbsPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 6));
+                thumbsPanel.setOpaque(false);
+
+                for (TranscriptEntry.AttachedImage img : entry.getAttachedImages()) {
+                    ImageIcon thumb = getAttachedThumbnail(entry, img);
+                    if (thumb == null) continue;
+
+                    JPanel cell = new JPanel(new BorderLayout(0, 2));
+                    cell.setOpaque(false);
+
+                    JLabel picLabel = new JLabel(thumb);
+                    picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
+                    picLabel.setOpaque(true);
+                    picLabel.setBackground(Color.WHITE);
+                    picLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    picLabel.setToolTipText(img.getId()
+                            + (img.getAlt().isEmpty() ? "" : " — " + img.getAlt()));
+                    picLabel.addMouseListener(toggle);
+                    cell.add(picLabel, BorderLayout.CENTER);
+
+                    String capStr = img.getId()
+                            + (img.getWidth() > 0 ? " · " + img.getWidth() + "×" + img.getHeight() : "");
+                    JLabel cap = new JLabel(capStr);
+                    cap.setFont(new Font("SansSerif", Font.PLAIN, 10));
+                    cap.setForeground(Color.GRAY);
+                    cap.addMouseListener(toggle);
+                    cell.add(cap, BorderLayout.SOUTH);
+
+                    thumbsPanel.add(cell);
+                }
+
+                if (thumbsPanel.getComponentCount() > 0) {
+                    richWrap.add(thumbsPanel, BorderLayout.SOUTH);
+                }
+
+                add(richWrap, BorderLayout.CENTER);
+                textArea = ta;
             } else {
                 textArea = new JTextArea(entry.getText());
                 textArea.setFont(new Font("SansSerif", Font.PLAIN, 13));
@@ -1954,7 +2110,8 @@ public final class LlmPanel extends JPanel {
 
         void refreshRowState() {
             boolean sent = entry.isSentToLlm();
-            boolean isImg = entry.isImage();
+            boolean isPureImg = entry.isImage();
+            boolean hasAnyImages = entry.hasAnyImages();
 
             if (rephrasing && checkBox.isSelected()) {
                 checkBox.setSelected(false);
@@ -1963,10 +2120,10 @@ public final class LlmPanel extends JPanel {
 
             checkBox.setEnabled(!sent && !rephrasing);
             sentLabel.setVisible(sent && !rephrasing);
-            rephrasingLabel.setVisible(rephrasing && !isImg);
+            rephrasingLabel.setVisible(rephrasing && !isPureImg);
 
-            rephraseSingleBtn.setEnabled(!rephrasing && !isImg);
-            rephraseGroupBtn.setEnabled(!rephrasing && !isImg);
+            rephraseSingleBtn.setEnabled(!rephrasing && !hasAnyImages);
+            rephraseGroupBtn.setEnabled(!rephrasing && !hasAnyImages);
             deleteBtn.setEnabled(!rephrasing);
 
             updateSelectionVisual();

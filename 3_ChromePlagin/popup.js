@@ -1,7 +1,7 @@
 // popup.js — окно настроек плагина
 
 const DEFAULTS = {
-    serverUrl: 'http://192.168.15.3:8080',
+    serverUrl: 'http://192.168.131.111:8080',
     authorName: 'ChromeExtension',
     enabled: false
 };

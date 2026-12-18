@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Multi-Block Text Copier",
-  "version": "2.1",
-  "description": "Копирует текст из блоков и отправляет на сервер стенографа; умеет выделять область и отправлять скриншот",
+  "version": "3.0",
+  "description": "Копирует текст и картинки из блоков, выделяет область и отправляет на сервер стенографа",
   "permissions": ["storage", "clipboardWrite", "activeTab"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "action": {

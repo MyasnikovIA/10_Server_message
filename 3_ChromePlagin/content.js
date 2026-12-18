@@ -1,11 +1,12 @@
-// content.js - Multi-Block Text Copier (v2.1)
-// + Выделение области курсором → скриншот → копирование в буфер и отправка на сервер
+// content.js - Multi-Block Text Copier (v2.2)
+// R/К — выбор элемента: картинка отправляется как [IMAGE], блок — как [RICH]
+// S/Ы — выделение области курсором: скриншот области → [IMAGE]
 (function () {
   'use strict';
 
   // ========== НАСТРОЙКИ ==========
   const settings = {
-    serverUrl: 'http://192.168.15.3:8080',
+    serverUrl: 'http://192.168.131.111:8080',
     authorName: 'ChromeExtension',
     enabled: false
   };
@@ -14,6 +15,7 @@
   let isElementSelectionMode = false;
   let highlightedElement = null;
   let originalCursor = '';
+  let originalOutline = '';
 
   // ========== РЕЖИМ ВЫДЕЛЕНИЯ ОБЛАСТИ ==========
   let isAreaSelectionMode = false;
@@ -63,9 +65,9 @@
   // ========== ПЕЧАТЬ ГОРЯЧИХ КЛАВИШ ==========
   function printHotkeys() {
     console.log('📌 Горячие клавиши Multi-Block Text Copier:');
-    console.log('   • Q + W  /  Й + Ц — скопировать блоки (описание + код)');
+    console.log('   • Q + W  /  Й + Ц — скопировать блоки (описание + код + картинки)');
     console.log('   • T / Е           — скопировать блоки (дубль)');
-    console.log('   • R / К           — выбрать элемент на странице');
+    console.log('   • R / К           — выбрать элемент (текст или картинку)');
     console.log('   • S / Ы           — выделить область и отправить как картинку');
     console.log('   • Esc             — отменить выбор/выделение');
     console.log('   • Ctrl + Shift + Y — скопировать блоки (глобальная команда)');
@@ -73,7 +75,7 @@
     console.log(`   🏷 Имя источника: ${settings.authorName}`);
   }
 
-  // ========== КОПИРОВАНИЕ + ОТПРАВКА + ОЧИСТКА БУФЕРА ==========
+  // ========== КОПИРОВАНИЕ ТЕКСТА + ОТПРАВКА ==========
   function copyAndSend(text, sourceDesc) {
     if (!text || !text.trim()) {
       console.warn('⚠️ Нет текста для копирования');
@@ -130,6 +132,256 @@
       .catch((err) => console.warn('⚠️ Не удалось очистить буфер:', err));
   }
 
+  // ========== RICH (текст со структурой + вложенные картинки) ==========
+  function copyRichAndSend(rich, sourceDesc) {
+    if (!rich || !rich.text || !rich.text.trim()) {
+      console.warn('⚠️ Нет текста для копирования');
+      return;
+    }
+
+    navigator.clipboard.writeText(rich.text)
+      .then(() => {
+        console.log(`📋 [${sourceDesc}] скопировано в буфер (${rich.text.length} симв., ` +
+          `картинок: ${rich.images ? rich.images.length : 0})`);
+        sendRichToServerAndMaybeClear(rich, sourceDesc);
+      })
+      .catch((err) => {
+        console.error('❌ Ошибка записи в буфер:', err);
+      });
+  }
+
+  function sendRichToServerAndMaybeClear(rich, sourceDesc) {
+    if (!settings.enabled) {
+      console.log('ℹ️ Плагин выключен — на сервер не отправляем, буфер сохранён.');
+      return;
+    }
+
+    const images = (rich.images || []).slice();
+
+    if (images.length === 0) {
+      sendToServerAndMaybeClear(rich.text, sourceDesc);
+      return;
+    }
+
+    resolveImagesToBase64(images, (resolvedImages) => {
+      chrome.runtime.sendMessage(
+        {
+          action: 'sendRichToServer',
+          serverUrl: settings.serverUrl,
+          authorName: settings.authorName,
+          text: rich.text,
+          images: resolvedImages
+        },
+        (resp) => {
+          if (chrome.runtime.lastError) {
+            console.warn('⚠️ sendRichToServer: ' + chrome.runtime.lastError.message);
+            console.log('ℹ️ Буфер НЕ очищен.');
+            return;
+          }
+          if (resp && resp.ok) {
+            console.log(`✅ Сервер принял [${sourceDesc}] (текст + ` +
+              `${resolvedImages.length} картинок). Очищаем буфер.`);
+            clearClipboard();
+          } else {
+            console.warn('❌ Сервер не принял rich-сообщение:',
+              resp && resp.error ? resp.error : 'нет ответа');
+            console.log('ℹ️ Буфер НЕ очищен.');
+          }
+        }
+      );
+    });
+  }
+
+  // ========== РАСТЕРИЗАЦИЯ SVG → PNG BASE64 ==========
+  function rasterizeSvgDataUrlToPng(dataUrl, fallbackW, fallbackH, callback) {
+    try {
+      const img = new Image();
+      img.onload = function () {
+        try {
+          let w = img.naturalWidth || img.width || fallbackW || 800;
+          let h = img.naturalHeight || img.height || fallbackH || 600;
+          const maxSide = 1600;
+          let dw = w, dh = h;
+          if (Math.max(w, h) > maxSide) {
+            const scale = maxSide / Math.max(w, h);
+            dw = Math.max(1, Math.round(w * scale));
+            dh = Math.max(1, Math.round(h * scale));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = dw;
+          canvas.height = dh;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, dw, dh);
+          ctx.drawImage(img, 0, 0, dw, dh);
+          const pngUrl = canvas.toDataURL('image/png');
+          const comma = pngUrl.indexOf(',');
+          const base64 = comma > 0 ? pngUrl.substring(comma + 1) : '';
+          if (base64) callback({ base64: base64, width: dw, height: dh });
+          else callback(null);
+        } catch (e) {
+          console.warn('rasterizeSvg canvas error:', e);
+          callback(null);
+        }
+      };
+      img.onerror = function (e) {
+        console.warn('rasterizeSvg load error:', e);
+        callback(null);
+      };
+      img.src = dataUrl;
+    } catch (e) {
+      console.warn('rasterizeSvg exception:', e);
+      callback(null);
+    }
+  }
+
+  function rasterizeSvgElementToDataUrl(svgElement) {
+    try {
+      const clone = svgElement.cloneNode(true);
+      const rect = svgElement.getBoundingClientRect();
+      let w = Math.round(rect.width);
+      let h = Math.round(rect.height);
+      if (!w || !h) {
+        const vb = svgElement.getAttribute('viewBox');
+        if (vb) {
+          const parts = vb.trim().split(/[\s,]+/).map(Number);
+          if (parts.length === 4) {
+            w = w || Math.round(parts[2]);
+            h = h || Math.round(parts[3]);
+          }
+        }
+      }
+      w = Math.max(1, w || 300);
+      h = Math.max(1, h || 200);
+      const maxSide = 1600;
+      const scale = Math.min(1, maxSide / Math.max(w, h));
+      const dw = Math.max(1, Math.round(w * scale));
+      const dh = Math.max(1, Math.round(h * scale));
+
+      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      clone.setAttribute('width', String(dw));
+      clone.setAttribute('height', String(dh));
+
+      const xml = new XMLSerializer().serializeToString(clone);
+      const svg64 = btoa(unescape(encodeURIComponent(xml)));
+      return {
+        dataUrl: 'data:image/svg+xml;base64,' + svg64,
+        width: dw,
+        height: dh
+      };
+    } catch (e) {
+      console.warn('rasterizeSvgElement error:', e);
+      return null;
+    }
+  }
+
+  // ========== РАЗРЕШЕНИЕ КАРТИНОК В BASE64 ==========
+  function resolveImagesToBase64(images, onDone) {
+    const results = new Array(images.length);
+    let remaining = images.length;
+
+    function finishOne(index, item) {
+      results[index] = item;
+      remaining--;
+      if (remaining <= 0) {
+        const clean = results.filter(r => r && r.base64);
+        onDone(clean);
+      }
+    }
+
+    function handleDataOrFetch(img, idx) {
+      const src = img.src || '';
+      if (!src) {
+        finishOne(idx, null);
+        return;
+      }
+
+      // SVG data URL или элемент с флагом svg=true — растеризуем в PNG
+      if (img.svg || src.startsWith('data:image/svg+xml')) {
+        rasterizeSvgDataUrlToPng(src, img.width, img.height, (res) => {
+          if (!res) {
+            finishOne(idx, null);
+            return;
+          }
+          finishOne(idx, {
+            id: img.id,
+            alt: img.alt || '',
+            base64: res.base64,
+            width: res.width,
+            height: res.height
+          });
+        });
+        return;
+      }
+
+      // Обычный data:image/... (png/jpeg/gif/webp)
+      if (src.startsWith('data:image/')) {
+        const comma = src.indexOf(',');
+        if (comma > 0) {
+          finishOne(idx, {
+            id: img.id,
+            alt: img.alt || '',
+            base64: src.substring(comma + 1),
+            width: img.width || 0,
+            height: img.height || 0
+          });
+        } else {
+          finishOne(idx, null);
+        }
+        return;
+      }
+
+      // http(s) / blob — через background fetchImageBase64
+      chrome.runtime.sendMessage(
+        { action: 'fetchImageBase64', url: src },
+        (resp) => {
+          if (chrome.runtime.lastError || !resp || !resp.ok) {
+            console.warn('⚠️ Не удалось получить картинку ' + img.id + ': ' +
+              (chrome.runtime.lastError ? chrome.runtime.lastError.message :
+                (resp && resp.error ? resp.error : 'нет ответа')));
+            finishOne(idx, null);
+            return;
+          }
+
+          const mime = resp.mime || '';
+          if (mime.toLowerCase().includes('svg')) {
+            // background вернул SVG как есть — растеризуем в PNG здесь
+            const svgDataUrl = 'data:image/svg+xml;base64,' + resp.base64;
+            rasterizeSvgDataUrlToPng(svgDataUrl, img.width, img.height, (res) => {
+              if (!res) {
+                finishOne(idx, null);
+                return;
+              }
+              finishOne(idx, {
+                id: img.id,
+                alt: img.alt || '',
+                base64: res.base64,
+                width: res.width,
+                height: res.height
+              });
+            });
+            return;
+          }
+
+          finishOne(idx, {
+            id: img.id,
+            alt: img.alt || '',
+            base64: resp.base64,
+            width: resp.width || img.width || 0,
+            height: resp.height || img.height || 0
+          });
+        }
+      );
+    }
+
+    if (images.length === 0) {
+      onDone([]);
+      return;
+    }
+
+    images.forEach((img, idx) => handleDataOrFetch(img, idx));
+  }
+
   // ========== КОПИРОВАНИЕ ПРЕДОПРЕДЕЛЁННЫХ БЛОКОВ ==========
   function copyBlocks() {
     if (!settings.enabled) {
@@ -143,30 +395,282 @@
     ];
 
     let allText = '';
+    let allImages = [];
 
     blocks.forEach((block) => {
       const element = document.querySelector(block.selector);
       if (element) {
-        const blockText = convertToText(element);
-        if (blockText.trim()) {
+        const rich = convertToRichText(element);
+        if (rich.text.trim()) {
           if (allText) allText += '\n\n';
           if (block.name === 'КОД') {
-            allText += `// === ${block.name.toUpperCase()} ===\n${transformCode(blockText)}`;
+            allText += `// === ${block.name.toUpperCase()} ===\n${transformCode(rich.text)}`;
           } else {
-            allText += `// === ${block.name.toUpperCase()} ===\n${blockText}`;
+            allText += `// === ${block.name.toUpperCase()} ===\n${rich.text}`;
+          }
+          if (block.name !== 'КОД' && rich.images && rich.images.length > 0) {
+            allImages = allImages.concat(rich.images);
           }
         }
       }
     });
 
     if (allText) {
-      copyAndSend(allText, 'предопределённые блоки');
+      copyRichAndSend({ text: allText, images: allImages }, 'предопределённые блоки');
     } else {
       console.warn('❌ Блоки не найдены на странице');
     }
   }
 
-  // ========== РЕЖИМ ВЫБОРА ЭЛЕМЕНТА ==========
+  // ========== ОПРЕДЕЛЕНИЕ КАРТИНОЧНОГО ЭЛЕМЕНТА ==========
+  function resolveSelectableTarget(target) {
+    if (!target) return null;
+
+    // Если клик пришёлся внутрь SVG — берём весь SVG
+    if (target.closest) {
+      const svg = target.closest('svg');
+      if (svg) return svg;
+
+      const img = target.closest('img');
+      if (img) return img;
+
+      const canvas = target.closest('canvas');
+      if (canvas) return canvas;
+
+      const picture = target.closest('picture');
+      if (picture) {
+        const innerImg = picture.querySelector('img');
+        if (innerImg) return innerImg;
+        return picture;
+      }
+
+      // Если это контейнер с background-image и почти без текста
+      const bgEl = findBackgroundImageElement(target);
+      if (bgEl) return bgEl;
+    }
+
+    return target;
+  }
+
+  function getBackgroundImageUrl(el) {
+    if (!el || !window.getComputedStyle) return null;
+    try {
+      const bg = window.getComputedStyle(el).backgroundImage;
+      if (!bg || bg === 'none') return null;
+      const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+      if (m && m[1]) return m[1];
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function findBackgroundImageElement(target) {
+    let el = target;
+    let depth = 0;
+    while (el && el !== document.body && depth < 3) {
+      const url = getBackgroundImageUrl(el);
+      if (url) {
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        const text = (el.textContent || '').trim();
+        if (rect && rect.width >= 30 && rect.height >= 30 && text.length < 80) {
+          return el;
+        }
+      }
+      el = el.parentElement;
+      depth++;
+    }
+    return null;
+  }
+
+  function isImageLikeElement(el) {
+    if (!el || !el.tagName) return false;
+    const tag = el.tagName.toUpperCase();
+    if (tag === 'IMG' || tag === 'SVG' || tag === 'CANVAS' || tag === 'PICTURE') return true;
+    if (getBackgroundImageUrl(el)) return true;
+    return false;
+  }
+
+  // ========== ЗАХВАТ ОДНОЙ КАРТИНКИ (R на картинку) ==========
+  function captureSingleImageElement(el, callback) {
+    if (!el) {
+      callback(null);
+      return;
+    }
+    const tag = el.tagName ? el.tagName.toUpperCase() : '';
+
+    if (tag === 'SVG') {
+      const svgInfo = rasterizeSvgElementToDataUrl(el);
+      if (!svgInfo) {
+        callback(null);
+        return;
+      }
+      rasterizeSvgDataUrlToPng(svgInfo.dataUrl, svgInfo.width, svgInfo.height, callback);
+      return;
+    }
+
+    if (tag === 'CANVAS') {
+      try {
+        const dataUrl = el.toDataURL('image/png');
+        const comma = dataUrl.indexOf(',');
+        const base64 = comma > 0 ? dataUrl.substring(comma + 1) : '';
+        if (base64) {
+          callback({ base64: base64, width: el.width || 0, height: el.height || 0 });
+        } else {
+          callback(null);
+        }
+      } catch (e) {
+        console.warn('canvas capture error:', e);
+        callback(null);
+      }
+      return;
+    }
+
+    if (tag === 'PICTURE') {
+      const innerImg = el.querySelector('img');
+      if (innerImg) captureSingleImageElement(innerImg, callback);
+      else callback(null);
+      return;
+    }
+
+    if (tag === 'IMG') {
+      const rawSrc = el.getAttribute('src') ||
+        el.getAttribute('data-src') ||
+        el.getAttribute('data-lazy-src') ||
+        el.src || '';
+      if (!rawSrc) {
+        callback(null);
+        return;
+      }
+      let absSrc = rawSrc;
+      try { absSrc = new URL(rawSrc, document.baseURI).href; } catch (e) {}
+
+      if (absSrc.startsWith('data:image/svg+xml')) {
+        rasterizeSvgDataUrlToPng(absSrc, el.naturalWidth || el.width || 800,
+          el.naturalHeight || el.height || 600, callback);
+        return;
+      }
+      if (absSrc.startsWith('data:image/')) {
+        const comma = absSrc.indexOf(',');
+        if (comma > 0) {
+          callback({
+            base64: absSrc.substring(comma + 1),
+            width: el.naturalWidth || el.width || 0,
+            height: el.naturalHeight || el.height || 0
+          });
+        } else callback(null);
+        return;
+      }
+
+      chrome.runtime.sendMessage({ action: 'fetchImageBase64', url: absSrc }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          callback(null);
+          return;
+        }
+        const mime = (resp.mime || '').toLowerCase();
+        if (mime.includes('svg')) {
+          const svgDataUrl = 'data:image/svg+xml;base64,' + resp.base64;
+          rasterizeSvgDataUrlToPng(svgDataUrl, el.naturalWidth || el.width || 800,
+            el.naturalHeight || el.height || 600, callback);
+        } else {
+          callback({
+            base64: resp.base64,
+            width: resp.width || el.naturalWidth || 0,
+            height: resp.height || el.naturalHeight || 0
+          });
+        }
+      });
+      return;
+    }
+
+    // background-image
+    const bgUrl = getBackgroundImageUrl(el);
+    if (bgUrl) {
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+      let absSrc = bgUrl;
+      try { absSrc = new URL(bgUrl, document.baseURI).href; } catch (e) {}
+
+      if (absSrc.startsWith('data:image/svg+xml')) {
+        rasterizeSvgDataUrlToPng(absSrc, rect.width, rect.height, callback);
+        return;
+      }
+      if (absSrc.startsWith('data:image/')) {
+        const comma = absSrc.indexOf(',');
+        if (comma > 0) {
+          callback({
+            base64: absSrc.substring(comma + 1),
+            width: Math.round(rect.width || 0),
+            height: Math.round(rect.height || 0)
+          });
+        } else callback(null);
+        return;
+      }
+      chrome.runtime.sendMessage({ action: 'fetchImageBase64', url: absSrc }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          callback(null);
+          return;
+        }
+        const mime = (resp.mime || '').toLowerCase();
+        if (mime.includes('svg')) {
+          const svgDataUrl = 'data:image/svg+xml;base64,' + resp.base64;
+          rasterizeSvgDataUrlToPng(svgDataUrl, rect.width, rect.height, callback);
+        } else {
+          callback({
+            base64: resp.base64,
+            width: resp.width || Math.round(rect.width || 0),
+            height: resp.height || Math.round(rect.height || 0)
+          });
+        }
+      });
+      return;
+    }
+
+    callback(null);
+  }
+
+  function copyImageBase64ToClipboard(base64) {
+    try {
+      if (typeof ClipboardItem === 'undefined' ||
+          !navigator.clipboard || !navigator.clipboard.write) return;
+      const bin = atob(base64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      const blob = new Blob([arr], { type: 'image/png' });
+      navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+        .then(() => console.log('📋 Картинка скопирована в буфер обмена'))
+        .catch((err) => console.warn('⚠️ Не удалось скопировать картинку в буфер:', err));
+    } catch (e) {
+      console.warn('⚠️ ClipboardItem error:', e);
+    }
+  }
+
+  function sendSingleImageToServer(base64, width, height, sourceDesc) {
+    if (!settings.enabled) {
+      console.log('ℹ️ Плагин выключен — картинка на сервер не отправлена.');
+      return;
+    }
+    chrome.runtime.sendMessage(
+      {
+        action: 'sendImageToServer',
+        serverUrl: settings.serverUrl,
+        authorName: settings.authorName,
+        base64: base64,
+        width: width || 0,
+        height: height || 0
+      },
+      (r) => {
+        if (chrome.runtime.lastError) {
+          console.warn('⚠️ sendImageToServer: ' + chrome.runtime.lastError.message);
+          return;
+        }
+        if (r && r.ok) {
+          console.log(`✅ Сервер принял [${sourceDesc}] (${width || '?'}×${height || '?'})`);
+        } else {
+          console.warn('❌ Сервер не принял изображение:', r && r.error);
+        }
+      }
+    );
+  }
+
+  // ========== РЕЖИМ ВЫБОРА ЭЛЕМЕНТА (R / К) ==========
   function startElementSelection() {
     if (!settings.enabled) {
       console.log('ℹ️ Плагин выключен — выбор элемента недоступен.');
@@ -182,8 +686,8 @@
     originalCursor = document.body.style.cursor;
     document.body.style.cursor = 'crosshair';
 
-    document.addEventListener('mouseover', handleMouseOver);
-    document.addEventListener('mouseout', handleMouseOut);
+    document.addEventListener('mouseover', handleMouseOver, true);
+    document.addEventListener('mouseout', handleMouseOut, true);
     document.addEventListener('click', handleElementClick, true);
     document.addEventListener('keydown', handleEscapeKey, true);
 
@@ -196,7 +700,8 @@
     isElementSelectionMode = false;
 
     if (highlightedElement) {
-      highlightedElement.style.outline = '';
+      highlightedElement.style.outline = originalOutline || '';
+      highlightedElement.style.outlineOffset = '';
       highlightedElement = null;
     }
 
@@ -204,8 +709,8 @@
       document.body.style.cursor = originalCursor;
     }
 
-    document.removeEventListener('mouseover', handleMouseOver);
-    document.removeEventListener('mouseout', handleMouseOut);
+    document.removeEventListener('mouseover', handleMouseOver, true);
+    document.removeEventListener('mouseout', handleMouseOut, true);
     document.removeEventListener('click', handleElementClick, true);
     document.removeEventListener('keydown', handleEscapeKey, true);
 
@@ -215,20 +720,27 @@
   function handleMouseOver(e) {
     if (!isElementSelectionMode) return;
 
-    if (highlightedElement && highlightedElement !== e.target) {
-      highlightedElement.style.outline = '';
+    const target = resolveSelectableTarget(e.target);
+    if (!target) return;
+
+    if (highlightedElement && highlightedElement !== target) {
+      highlightedElement.style.outline = originalOutline || '';
+      highlightedElement.style.outlineOffset = '';
     }
 
-    highlightedElement = e.target;
-    highlightedElement.style.outline = '2px solid #ff4444';
-    highlightedElement.style.outlineOffset = '2px';
+    highlightedElement = target;
+    originalOutline = target.style.outline || '';
+    target.style.outline = '3px solid #ff4444';
+    target.style.outlineOffset = '2px';
   }
 
   function handleMouseOut(e) {
     if (!isElementSelectionMode || !highlightedElement) return;
 
-    if (highlightedElement === e.target) {
-      highlightedElement.style.outline = '';
+    const target = resolveSelectableTarget(e.target);
+    if (highlightedElement === target || highlightedElement === e.target) {
+      highlightedElement.style.outline = originalOutline || '';
+      highlightedElement.style.outlineOffset = '';
       highlightedElement = null;
     }
   }
@@ -247,8 +759,31 @@
     e.preventDefault();
     e.stopPropagation();
 
-    const selectedElement = e.target;
-    const convertedText = convertToText(selectedElement);
+    const selectedElement = resolveSelectableTarget(e.target);
+    if (!selectedElement) {
+      stopElementSelection();
+      return;
+    }
+
+    // ---- Если выбран картинко-подобный элемент — отправляем как [IMAGE] ----
+    if (isImageLikeElement(selectedElement)) {
+      const tag = selectedElement.tagName || 'UNKNOWN';
+      stopElementSelection();
+
+      captureSingleImageElement(selectedElement, (imgData) => {
+        if (!imgData || !imgData.base64) {
+          console.warn('❌ Не удалось получить base64 выбранной картинки');
+          return;
+        }
+        copyImageBase64ToClipboard(imgData.base64);
+        sendSingleImageToServer(imgData.base64, imgData.width, imgData.height,
+          `картинка <${tag}>`);
+      });
+      return;
+    }
+
+    // ---- Обычный элемент / контейнер: текст + вложенные картинки ----
+    const rich = convertToRichText(selectedElement);
 
     const tag = selectedElement.tagName || 'UNKNOWN';
     const cls = getClassName(selectedElement) || 'нет';
@@ -258,9 +793,9 @@
       `// === ВЫБРАННЫЙ ЭЛЕМЕНТ: ${tag} ===\n` +
       `// === КЛАССЫ: ${cls} ===\n` +
       `// === ID: ${id} ===\n\n` +
-      convertedText;
+      rich.text;
 
-    copyAndSend(elementInfo, `элемент <${tag}>`);
+    copyRichAndSend({ text: elementInfo, images: rich.images }, `элемент <${tag}>`);
     stopElementSelection();
   }
 
@@ -271,7 +806,7 @@
     return '';
   }
 
-  // ========== РЕЖИМ ВЫДЕЛЕНИЯ ОБЛАСТИ (СКРИНШОТ) ==========
+  // ========== РЕЖИМ ВЫДЕЛЕНИЯ ОБЛАСТИ (S / Ы) ==========
   function startAreaSelection() {
     if (!settings.enabled) {
       console.log('ℹ️ Плагин выключен — выделение области недоступно.');
@@ -349,7 +884,6 @@
       h: Math.max(0, y2 - y1)
     };
 
-    // Сначала убираем оверлей, чтобы он не попал в скриншот
     cleanupAreaSelection();
 
     if (rect.w < 5 || rect.h < 5) {
@@ -358,7 +892,7 @@
     }
 
     // Даём браузеру перерисовать страницу без оверлея
-    setTimeout(() => captureAreaAndSend(rect), 60);
+    setTimeout(() => captureAreaAndSend(rect), 100);
   }
 
   function onAreaKeyDown(e) {
@@ -420,57 +954,14 @@
         const h = resp.height;
 
         console.log(`📷 Область захвачена: ${w}×${h} (${base64.length} симв. base64)`);
-
-        // 1) Попытка скопировать в буфер обмена как картинку
-        try {
-          if (typeof ClipboardItem !== 'undefined' &&
-              navigator.clipboard &&
-              navigator.clipboard.write) {
-            const bin = atob(base64);
-            const arr = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-            const blob = new Blob([arr], { type: 'image/png' });
-            navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
-              .then(() => console.log('📋 Картинка скопирована в буфер обмена'))
-              .catch((err) => console.warn('⚠️ Не удалось скопировать картинку в буфер:', err));
-          }
-        } catch (e) {
-          console.warn('⚠️ Clipboard API error:', e);
-        }
-
-        // 2) Отправка на сервер
-        if (!settings.enabled) {
-          console.log('ℹ️ Плагин выключен — картинка на сервер не отправлена.');
-          return;
-        }
-
-        chrome.runtime.sendMessage(
-          {
-            action: 'sendImageToServer',
-            serverUrl: settings.serverUrl,
-            authorName: settings.authorName,
-            base64: base64,
-            width: w,
-            height: h
-          },
-          (r) => {
-            if (chrome.runtime.lastError) {
-              console.warn('⚠️ sendImageToServer:', chrome.runtime.lastError.message);
-              return;
-            }
-            if (r && r.ok) {
-              console.log(`✅ Сервер принял изображение (${w}×${h})`);
-            } else {
-              console.warn('❌ Сервер не принял изображение:', r && r.error);
-            }
-          }
-        );
+        copyImageBase64ToClipboard(base64);
+        sendSingleImageToServer(base64, w, h, 'выделенная область');
       }
     );
   }
 
-  // ========== КОНВЕРТАЦИЯ HTML → ТЕКСТ ==========
-  function convertToText(element) {
+  // ========== КОНВЕРТАЦИЯ HTML → RICH TEXT ==========
+  function convertToRichText(element) {
     const clone = element.cloneNode(true);
 
     const hiddenElements = clone.querySelectorAll(
@@ -481,6 +972,9 @@
     const isCodeBlock = element.classList &&
       (element.classList.contains('view-lines') ||
        (element.matches && element.matches('.view-lines *')));
+
+    const images = [];
+    let imgCounter = 0;
 
     function processElement(el, depth) {
       depth = depth || 0;
@@ -508,9 +1002,112 @@
         return indent + text + '\n';
       }
 
-      if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return '';
+      if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE' || el.tagName === 'NOSCRIPT') return '';
 
       const tagName = el.tagName.toLowerCase();
+
+      if (tagName === 'img') {
+        if (isCodeBlock) return '';
+        const rawSrc = el.getAttribute('src') ||
+          el.getAttribute('data-src') ||
+          el.getAttribute('data-lazy-src') ||
+          el.src || '';
+        const alt = (el.getAttribute('alt') || el.getAttribute('title') || '').trim();
+        if (!rawSrc) return '';
+
+        let absSrc = rawSrc;
+        try { absSrc = new URL(rawSrc, document.baseURI).href; } catch (e) {}
+
+        imgCounter++;
+        const id = 'IMG_' + imgCounter;
+        const w = el.naturalWidth || el.width || 0;
+        const h = el.naturalHeight || el.height || 0;
+        const isSvg = absSrc.toLowerCase().includes('.svg') ||
+          absSrc.startsWith('data:image/svg+xml');
+
+        images.push({
+          id: id,
+          src: absSrc,
+          alt: alt,
+          width: w,
+          height: h,
+          svg: isSvg
+        });
+
+        const altPart = alt ? ': ' + alt : '';
+        return indent + '[' + id + altPart + ']\n';
+      }
+
+      if (tagName === 'canvas') {
+        if (isCodeBlock) return '';
+        try {
+          const dataUrl = el.toDataURL('image/png');
+          if (!dataUrl || dataUrl === 'data:,') return '';
+          imgCounter++;
+          const id = 'IMG_' + imgCounter;
+          images.push({
+            id: id,
+            src: dataUrl,
+            alt: el.getAttribute('aria-label') || 'canvas',
+            width: el.width || 0,
+            height: el.height || 0,
+            svg: false
+          });
+          return indent + '[' + id + ': canvas]\n';
+        } catch (e) { return ''; }
+      }
+
+      if (tagName === 'svg') {
+        if (isCodeBlock) return '';
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        const small = rect && rect.width > 0 && rect.height > 0 &&
+          rect.width < 24 && rect.height < 24 && !el.getAttribute('viewBox');
+        if (small) return '';
+
+        const svgInfo = rasterizeSvgElementToDataUrl(el);
+        if (!svgInfo) return '';
+
+        imgCounter++;
+        const id = 'IMG_' + imgCounter;
+        const alt = (el.getAttribute('aria-label') ||
+          el.getAttribute('role') || 'svg').trim();
+        images.push({
+          id: id,
+          src: svgInfo.dataUrl,
+          alt: alt,
+          width: svgInfo.width,
+          height: svgInfo.height,
+          svg: true
+        });
+        return indent + '[' + id + ': svg]\n';
+      }
+
+      // background-image у div/section/figure/span без текста
+      if (!isCodeBlock && tagName !== 'div' && tagName !== 'section' &&
+          tagName !== 'figure' && tagName !== 'span') {
+        // fallthrough
+      }
+      if (!isCodeBlock && (tagName === 'div' || tagName === 'section' ||
+          tagName === 'figure' || tagName === 'span')) {
+        const bgUrl = getBackgroundImageUrl(el);
+        const textContent = (el.textContent || '').trim();
+        if (bgUrl && textContent.length < 80 && el.children.length === 0) {
+          let absSrc = bgUrl;
+          try { absSrc = new URL(bgUrl, document.baseURI).href; } catch (e) {}
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+          imgCounter++;
+          const id = 'IMG_' + imgCounter;
+          images.push({
+            id: id,
+            src: absSrc,
+            alt: 'background',
+            width: Math.round(rect.width || 0),
+            height: Math.round(rect.height || 0),
+            svg: absSrc.toLowerCase().includes('.svg') || absSrc.startsWith('data:image/svg+xml')
+          });
+          return indent + '[' + id + ': background]\n';
+        }
+      }
 
       switch (tagName) {
         case 'div': case 'section': case 'article': case 'header':
@@ -527,9 +1124,11 @@
         case 'ul': case 'ol': result += indent + '[LIST]\n'; break;
         case 'li': result += indent + '• '; break;
         case 'a': result += indent + '[LINK: '; break;
+        case 'figure': result += indent + '[FIGURE]\n'; break;
+        case 'figcaption': result += indent + '[CAPTION]\n'; break;
         default:
           if (!['span', 'strong', 'em', 'b', 'i', 'small', 'mark',
-                'del', 'ins', 'sub', 'sup'].includes(tagName)) {
+                'del', 'ins', 'sub', 'sup', 'picture', 'source'].includes(tagName)) {
             result += indent + '<' + tagName + '>\n';
           }
       }
@@ -567,14 +1166,19 @@
       return result;
     }
 
-    const text = processElement(clone, 0);
-    return text
+    const text = processElement(clone, 0)
       .split('\n')
       .map((line) => line.trimEnd())
       .filter((line) => line.length > 0 || line.includes('|'))
       .join('\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
+
+    return { text: text, images: images };
+  }
+
+  function convertToText(element) {
+    return convertToRichText(element).text;
   }
 
   // ========== ТРАНСФОРМАЦИЯ КОДА ==========
@@ -670,16 +1274,22 @@
       this.areaSelectionKeys = new Set(['s', 'S', 'ы', 'Ы']);
 
       this.onKeyDown = this.handleKeyDown.bind(this);
-      document.addEventListener('keydown', this.onKeyDown);
+      // capture=true: ловим раньше редакторов/страниц
+      document.addEventListener('keydown', this.onKeyDown, true);
     }
 
     handleKeyDown(event) {
       if (!settings.enabled) return;
-      if (this.isInputField(event.target)) return;
+      // Не мешаем вводу, если пользователь печатает с Ctrl/Alt/Meta
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+
+      const targetIsInput = this.isInputField(event.target);
 
       const key = event.key;
 
-      // S / Ы — режим выделения области (скриншот)
+      // В полях ввода пропускаем одиночные буквы, чтобы не ломать набор кода
+      if (targetIsInput) return;
+
       if (this.areaSelectionKeys.has(key)) {
         event.preventDefault();
         event.stopPropagation();
@@ -687,7 +1297,6 @@
         return;
       }
 
-      // R / К — режим выбора элемента
       if (this.elementSelectionKeys.has(key)) {
         event.preventDefault();
         event.stopPropagation();
@@ -695,7 +1304,6 @@
         return;
       }
 
-      // T / Е — копирование блоков
       if (this.copyBlockKeys.has(key)) {
         event.preventDefault();
         event.stopPropagation();
@@ -703,7 +1311,6 @@
         return;
       }
 
-      // Q + W — комбинация
       this.keySequence.push({ key: key, time: Date.now() });
       this.cleanOldKeys();
 
@@ -727,13 +1334,13 @@
 
     isInputField(element) {
       if (!element || !element.tagName) return false;
-      return (
-        element.tagName === 'INPUT' ||
-        element.tagName === 'TEXTAREA' ||
-        element.tagName === 'SELECT' ||
-        element.isContentEditable ||
-        element.getAttribute('role') === 'textbox'
-      );
+      const tag = element.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (element.isContentEditable) return true;
+      if (element.getAttribute && element.getAttribute('role') === 'textbox') return true;
+      // Monaco editor
+      if (element.closest && element.closest('.monaco-editor, .view-lines')) return true;
+      return false;
     }
   }
 
