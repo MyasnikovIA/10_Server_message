@@ -4,17 +4,29 @@ import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.vk.VirtualKeyboardService;
 
+import javax.imageio.ImageIO;
 import javax.swing.*;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 public class ClientPanel extends JPanel {
+
+    // Максимальный размер миниатюры изображения в списке
+    private static final int THUMB_MAX_W = 500;
+    private static final int THUMB_MAX_H = 350;
+
     private final TranscriptServer server;
     private String clientName;
     private ClientSession session;
@@ -32,6 +44,9 @@ public class ClientPanel extends JPanel {
     private JLabel selectionOrderLabel;
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss");
     private String lastCopiedText = "";
+
+    // Кеш миниатюр по id записи (null — картинка недоступна)
+    private final Map<String, ImageIcon> imageThumbCache = new HashMap<>();
 
     public ClientPanel(String clientName, ClientSession session, TranscriptServer server) {
         this.clientName = clientName;
@@ -217,11 +232,24 @@ public class ClientPanel extends JPanel {
         }
         leftPanel.add(orderLabel, BorderLayout.CENTER);
 
+        // Значок типа записи (картинка/текст)
+        if (entry.isImage()) {
+            JLabel imgBadge = new JLabel("🖼");
+            imgBadge.setFont(new Font("SansSerif", Font.PLAIN, 12));
+            imgBadge.setForeground(new Color(0, 100, 200));
+            imgBadge.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 4));
+            leftPanel.add(imgBadge, BorderLayout.EAST);
+        }
+
         JLabel timeLabel = new JLabel(entry.getTimestamp());
         timeLabel.setFont(new Font("Monospaced", Font.PLAIN, 10));
         timeLabel.setForeground(Color.GRAY);
         timeLabel.setBorder(BorderFactory.createEmptyBorder(0, 5, 0, 0));
-        leftPanel.add(timeLabel, BorderLayout.EAST);
+        // Помещаем timeLabel в отдельную панель слева от actions, чтобы не перекрывался
+        JPanel leftWrapper = new JPanel(new BorderLayout(5, 0));
+        leftWrapper.setBackground(panel.getBackground());
+        leftWrapper.add(leftPanel, BorderLayout.WEST);
+        leftWrapper.add(timeLabel, BorderLayout.CENTER);
 
         // ---- Мини-кнопки на записи: копировать / на ВК / озвучить ----
         JPanel actionsPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 2, 0));
@@ -242,64 +270,79 @@ public class ClientPanel extends JPanel {
         actionsPanel.add(copyBtn);
 
         JButton vkBtn = new JButton("📤");
-        vkBtn.setToolTipText("Отправить текст записи на виртуальную клавиатуру");
         vkBtn.setFont(new Font("SansSerif", Font.PLAIN, 11));
         vkBtn.setFocusPainted(false);
         vkBtn.setContentAreaFilled(false);
         vkBtn.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
         vkBtn.setForeground(new Color(0, 120, 200));
-        vkBtn.setEnabled(!entry.isPartial());
-        vkBtn.addActionListener(e -> sendEntryToVk(entry));
+        if (entry.isImage()) {
+            vkBtn.setEnabled(false);
+            vkBtn.setToolTipText("Изображение нельзя отправить на виртуальную клавиатуру");
+        } else {
+            vkBtn.setToolTipText("Отправить текст записи на виртуальную клавиатуру");
+            vkBtn.setEnabled(!entry.isPartial());
+            vkBtn.addActionListener(e -> sendEntryToVk(entry));
+        }
         actionsPanel.add(vkBtn);
 
         JButton speakBtn = new JButton("🔊");
-        speakBtn.setToolTipText("Озвучить текст записи");
         speakBtn.setFont(new Font("SansSerif", Font.PLAIN, 11));
         speakBtn.setFocusPainted(false);
         speakBtn.setContentAreaFilled(false);
         speakBtn.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
         speakBtn.setForeground(new Color(46, 125, 50));
-        speakBtn.setEnabled(!entry.isPartial());
-        speakBtn.addActionListener(e -> speakText(entry.getText()));
+        if (entry.isImage()) {
+            speakBtn.setEnabled(false);
+            speakBtn.setToolTipText("Изображение нельзя озвучить");
+        } else {
+            speakBtn.setToolTipText("Озвучить текст записи");
+            speakBtn.setEnabled(!entry.isPartial());
+            speakBtn.addActionListener(e -> speakText(entry.getText()));
+        }
         actionsPanel.add(speakBtn);
 
         JPanel topPanel = new JPanel(new BorderLayout(5, 0));
         topPanel.setBackground(panel.getBackground());
-        topPanel.add(leftPanel, BorderLayout.CENTER);
+        topPanel.add(leftWrapper, BorderLayout.CENTER);
         topPanel.add(actionsPanel, BorderLayout.EAST);
         panel.add(topPanel, BorderLayout.NORTH);
 
-        JTextArea textArea = new JTextArea(entry.getText());
-        textArea.setFont(new Font("Arial", Font.PLAIN, 13));
-        textArea.setLineWrap(true);
-        textArea.setWrapStyleWord(true);
-        textArea.setEditable(false);
-        textArea.setBackground(panel.getBackground());
-
-        if (entry.isPartial()) {
-            textArea.setForeground(new Color(150, 100, 0));
-        } else if (entry.isSelected()) {
-            textArea.setForeground(new Color(0, 0, 150));
+        // ---- Центр: текст или изображение ----
+        if (entry.isImage()) {
+            panel.add(createImagePreview(entry, panel.getBackground()), BorderLayout.CENTER);
         } else {
-            textArea.setForeground(Color.BLACK);
-        }
+            JTextArea textArea = new JTextArea(entry.getText());
+            textArea.setFont(new Font("Arial", Font.PLAIN, 13));
+            textArea.setLineWrap(true);
+            textArea.setWrapStyleWord(true);
+            textArea.setEditable(false);
+            textArea.setBackground(panel.getBackground());
 
-        textArea.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
-
-        MouseAdapter selectionAdapter = new MouseAdapter() {
-            @Override
-            public void mouseClicked(MouseEvent e) {
-                toggleEntrySelection(entry);
+            if (entry.isPartial()) {
+                textArea.setForeground(new Color(150, 100, 0));
+            } else if (entry.isSelected()) {
+                textArea.setForeground(new Color(0, 0, 150));
+            } else {
+                textArea.setForeground(Color.BLACK);
             }
-        };
 
-        textArea.addMouseListener(selectionAdapter);
-        panel.addMouseListener(selectionAdapter);
+            textArea.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
 
-        int height = Math.min(200, Math.max(40, textArea.getPreferredSize().height + 10));
-        textArea.setPreferredSize(new Dimension(0, height));
+            MouseAdapter selectionAdapter = new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    toggleEntrySelection(entry);
+                }
+            };
 
-        panel.add(textArea, BorderLayout.CENTER);
+            textArea.addMouseListener(selectionAdapter);
+            panel.addMouseListener(selectionAdapter);
+
+            int height = Math.min(200, Math.max(40, textArea.getPreferredSize().height + 10));
+            textArea.setPreferredSize(new Dimension(0, height));
+
+            panel.add(textArea, BorderLayout.CENTER);
+        }
 
         if (entry.isPartial()) {
             panel.setBorder(BorderFactory.createCompoundBorder(
@@ -315,6 +358,127 @@ public class ClientPanel extends JPanel {
 
         return panel;
     }
+
+    // ============================================================
+    //  Превью изображения
+    // ============================================================
+
+    private JComponent createImagePreview(TranscriptEntry entry, Color bg) {
+        JPanel wrapper = new JPanel(new BorderLayout(5, 5));
+        wrapper.setBackground(bg);
+        wrapper.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
+
+        ImageIcon icon = getImageThumbnail(entry);
+        if (icon != null) {
+            JLabel picLabel = new JLabel(icon);
+            picLabel.setHorizontalAlignment(SwingConstants.LEFT);
+            picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
+            picLabel.setOpaque(true);
+            picLabel.setBackground(Color.WHITE);
+            wrapper.add(picLabel, BorderLayout.CENTER);
+
+            // Клик по картинке = выбор/снятие выбора (как по тексту)
+            MouseAdapter selectionAdapter = new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    toggleEntrySelection(entry);
+                }
+            };
+            picLabel.addMouseListener(selectionAdapter);
+        } else {
+            JLabel errLabel = new JLabel("🖼 [Изображение недоступно]");
+            errLabel.setForeground(Color.GRAY);
+            errLabel.setFont(new Font("Arial", Font.ITALIC, 12));
+            wrapper.add(errLabel, BorderLayout.CENTER);
+
+            MouseAdapter selectionAdapter = new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    toggleEntrySelection(entry);
+                }
+            };
+            errLabel.addMouseListener(selectionAdapter);
+        }
+
+        StringBuilder info = new StringBuilder(entry.getText());
+        if (entry.getImageWidth() > 0 && entry.getImageHeight() > 0) {
+            info.append("  ·  ").append(entry.getImageWidth())
+                    .append("×").append(entry.getImageHeight()).append(" px");
+        }
+        JLabel infoLabel = new JLabel(info.toString());
+        infoLabel.setFont(new Font("Arial", Font.PLAIN, 11));
+        infoLabel.setForeground(Color.GRAY);
+        infoLabel.setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
+        wrapper.add(infoLabel, BorderLayout.SOUTH);
+
+        return wrapper;
+    }
+
+    private ImageIcon getImageThumbnail(TranscriptEntry entry) {
+        String id = entry.getId();
+        if (imageThumbCache.containsKey(id)) {
+            return imageThumbCache.get(id);
+        }
+
+        Image img = loadImage(entry);
+        if (img == null) {
+            imageThumbCache.put(id, null);
+            return null;
+        }
+
+        int w = img.getWidth(null);
+        int h = img.getHeight(null);
+        if (w <= 0 || h <= 0) {
+            imageThumbCache.put(id, null);
+            return null;
+        }
+
+        double scale = Math.min(
+                (double) THUMB_MAX_W / w,
+                (double) THUMB_MAX_H / h);
+        if (scale > 1.0) scale = 1.0;
+
+        int dw = Math.max(1, (int) Math.round(w * scale));
+        int dh = Math.max(1, (int) Math.round(h * scale));
+
+        BufferedImage scaled = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = scaled.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.setRenderingHint(RenderingHints.KEY_RENDERING,
+                RenderingHints.VALUE_RENDER_QUALITY);
+        g.drawImage(img, 0, 0, dw, dh, null);
+        g.dispose();
+
+        ImageIcon icon = new ImageIcon(scaled);
+        imageThumbCache.put(id, icon);
+        return icon;
+    }
+
+    private Image loadImage(TranscriptEntry entry) {
+        try {
+            // Приоритет — файл на диске (может не быть в памяти)
+            if (entry.getImagePath() != null && !entry.getImagePath().isEmpty()) {
+                File f = new File(entry.getImagePath());
+                if (f.exists() && f.isFile()) {
+                    return ImageIO.read(f);
+                }
+            }
+            // Резерв — base64
+            if (entry.getImageBase64() != null && !entry.getImageBase64().isEmpty()) {
+                byte[] bytes = Base64.getDecoder().decode(entry.getImageBase64());
+                return ImageIO.read(new ByteArrayInputStream(bytes));
+            }
+        } catch (Exception e) {
+            System.err.println("Ошибка загрузки изображения (entry=" + entry.getId() + "): "
+                    + e.getMessage());
+        }
+        return null;
+    }
+
+    // ============================================================
+    //  Выбор / копирование
+    // ============================================================
 
     private void toggleEntrySelection(TranscriptEntry entry) {
         session.toggleEntrySelection(entry);
@@ -348,7 +512,7 @@ public class ClientPanel extends JPanel {
             StringBuilder sb = new StringBuilder("Порядок выбора: ");
             for (int i = 0; i < Math.min(5, selectedInOrder.size()); i++) {
                 TranscriptEntry entry = selectedInOrder.get(i);
-                String text = entry.getText();
+                String text = entry.isImage() ? entry.getText() : entry.getText();
                 String shortText = text.length() > 20 ? text.substring(0, 20) + "..." : text;
                 if (i > 0) sb.append(" → ");
                 sb.append("#").append(i + 1).append(": \"").append(shortText).append("\"");
@@ -413,7 +577,8 @@ public class ClientPanel extends JPanel {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < selected.size(); i++) {
             if (i > 0) sb.append("\n\n");
-            sb.append(selected.get(i).getText());
+            TranscriptEntry e = selected.get(i);
+            sb.append(e.getText());
         }
         speakText(sb.toString());
     }
@@ -441,6 +606,7 @@ public class ClientPanel extends JPanel {
                     partialLabel.setText("");
                 }
                 session.removeEntry(entry);
+                imageThumbCache.remove(entry.getId());
             }
 
             lastCopiedText = "";
@@ -461,6 +627,7 @@ public class ClientPanel extends JPanel {
             session.setCurrentPartialEntry(null);
             partialLabel.setText("");
             lastCopiedText = "";
+            imageThumbCache.clear();
             refresh();
 
             statusLabel.setText("Активен | ✅ История очищена");
@@ -472,6 +639,13 @@ public class ClientPanel extends JPanel {
 
     public void addFinalText(TranscriptEntry finalEntry) {
         SwingUtilities.invokeLater(() -> {
+            // Изображения не связаны с partial-записями: добавляем как отдельную запись
+            if (finalEntry.isImage()) {
+                session.addEntry(finalEntry);
+                refresh();
+                return;
+            }
+
             boolean wasPartialSelected = false;
 
             TranscriptEntry partialEntry = session.getCurrentPartialEntry();
@@ -542,13 +716,10 @@ public class ClientPanel extends JPanel {
 
     private void sendEntryToVk(TranscriptEntry entry) {
         if (entry == null || entry.getText() == null || entry.getText().isEmpty()) return;
+        if (entry.isImage()) return; // на клавиатуру картинки не отправляем
         sendTextToVk(entry.getText());
     }
 
-    /**
-     * Вся отправка текста на ВК идёт через окно ВК (TranscriptServer.sendTextToVk).
-     * Здесь только обрабатываем результат.
-     */
     private void sendTextToVk(String text) {
         if (text == null || text.trim().isEmpty()) return;
 

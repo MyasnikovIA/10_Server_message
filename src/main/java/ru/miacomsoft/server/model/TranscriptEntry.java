@@ -12,6 +12,13 @@ public class TranscriptEntry {
     private boolean selected;
     private boolean sentToLlm;
 
+    // ---- Изображение ----
+    private boolean isImage;
+    private String imageBase64;
+    private String imagePath;
+    private int imageWidth;
+    private int imageHeight;
+
     public TranscriptEntry(String text, String timestamp, boolean isPartial) {
         this.id = UUID.randomUUID().toString();
         this.createdAtMillis = System.currentTimeMillis();
@@ -21,6 +28,25 @@ public class TranscriptEntry {
         this.isFinalized = !isPartial;
         this.selected = false;
         this.sentToLlm = false;
+        this.isImage = false;
+    }
+
+    public TranscriptEntry(String text, String timestamp,
+                           String imageBase64, String imagePath,
+                           int imageWidth, int imageHeight) {
+        this.id = UUID.randomUUID().toString();
+        this.createdAtMillis = System.currentTimeMillis();
+        this.text = text;
+        this.timestamp = timestamp;
+        this.isPartial = false;
+        this.isFinalized = true;
+        this.selected = false;
+        this.sentToLlm = false;
+        this.isImage = true;
+        this.imageBase64 = imageBase64;
+        this.imagePath = imagePath;
+        this.imageWidth = imageWidth;
+        this.imageHeight = imageHeight;
     }
 
     public String getId() {
@@ -74,8 +100,33 @@ public class TranscriptEntry {
         this.sentToLlm = sentToLlm;
     }
 
+    // ---- Изображение ----
+
+    public boolean isImage() {
+        return isImage;
+    }
+
+    public String getImageBase64() {
+        return imageBase64;
+    }
+
+    public String getImagePath() {
+        return imagePath;
+    }
+
+    public int getImageWidth() {
+        return imageWidth;
+    }
+
+    public int getImageHeight() {
+        return imageHeight;
+    }
+
     @Override
     public String toString() {
+        if (isImage) {
+            return "[" + timestamp + "] " + text;
+        }
         return "[" + timestamp + "] " + text;
     }
 }

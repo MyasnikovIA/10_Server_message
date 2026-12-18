@@ -5,9 +5,15 @@ import javax.swing.border.EmptyBorder;
 import javax.swing.text.html.HTMLEditorKit;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.function.Consumer;
+import javax.imageio.ImageIO;
 
 /**
  * Панель одного сообщения в чате LLM (USER / ASSISTANT).
@@ -16,17 +22,23 @@ import java.util.function.Consumer;
  *   • текстовые (JTextPane с HTML);
  *   • блоки кода (шапка с кнопками «📋 Код» и «📤» + JTextPane с <pre>).
  *
+ * Для сообщений USER дополнительно можно передать список изображений
+ * (base64 PNG/JPEG) — они показываются миниатюрами над текстом.
+ *
  * Кнопки «📋 Копировать текст» / «📤 На ВК» расположены внизу карточки.
- * vkSender может быть null — тогда кнопки отправки на ВК не показываются.
  */
 public final class LlmChatMessagePanel extends JPanel {
 
     public enum Role { USER, ASSISTANT }
 
+    private static final int THUMB_MAX_W = 320;
+    private static final int THUMB_MAX_H = 240;
+
     private final Role role;
     private final Consumer<String> vkSender;
     private final JPanel card;
     private final JPanel contentPanel;
+    private final JPanel imagesPanel;
     private final JButton copyAllBtn;
     private final JButton sendAllToVkBtn;
 
@@ -35,6 +47,20 @@ public final class LlmChatMessagePanel extends JPanel {
     private final List<JComponent> lastComponents = new ArrayList<>();
 
     public LlmChatMessagePanel(Role role, String initialText, Consumer<String> vkSender) {
+        this(role, initialText, null, vkSender);
+    }
+
+    public LlmChatMessagePanel(Role role, String initialText, List<String> imagesBase64) {
+        this(role, initialText, imagesBase64, null);
+    }
+
+    public LlmChatMessagePanel(Role role, String initialText) {
+        this(role, initialText, null, null);
+    }
+
+    public LlmChatMessagePanel(Role role, String initialText,
+                               List<String> imagesBase64,
+                               Consumer<String> vkSender) {
         this.role = role;
         this.vkSender = vkSender;
         this.content.append(initialText == null ? "" : initialText);
@@ -49,11 +75,32 @@ public final class LlmChatMessagePanel extends JPanel {
                 new EmptyBorder(8, 12, 8, 12)));
         card.setBackground(bgColor());
 
+        // ---- Центральная часть: миниатюры сверху, текст снизу ----
+        JPanel centerWrapper = new JPanel(new BorderLayout(0, 6));
+        centerWrapper.setOpaque(false);
+
+        imagesPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 6));
+        imagesPanel.setOpaque(false);
+        imagesPanel.setVisible(false);
+
+        if (imagesBase64 != null && !imagesBase64.isEmpty()) {
+            for (String b64 : imagesBase64) {
+                JComponent imgComp = buildImageComponent(b64);
+                if (imgComp != null) {
+                    imagesPanel.add(imgComp);
+                    imagesPanel.setVisible(true);
+                }
+            }
+        }
+
         contentPanel = new JPanel();
         contentPanel.setLayout(new BoxLayout(contentPanel, BoxLayout.Y_AXIS));
         contentPanel.setOpaque(false);
 
-        card.add(contentPanel, BorderLayout.CENTER);
+        centerWrapper.add(imagesPanel, BorderLayout.NORTH);
+        centerWrapper.add(contentPanel, BorderLayout.CENTER);
+
+        card.add(centerWrapper, BorderLayout.CENTER);
 
         // ---- Нижняя панель действий ----
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
@@ -93,11 +140,6 @@ public final class LlmChatMessagePanel extends JPanel {
         updateView();
     }
 
-    // Совместимость со старым вызовом (без vkSender)
-    public LlmChatMessagePanel(Role role, String initialText) {
-        this(role, initialText, null);
-    }
-
     public Role getRole() {
         return role;
     }
@@ -116,6 +158,76 @@ public final class LlmChatMessagePanel extends JPanel {
         if (delta == null || delta.isEmpty()) return;
         content.append(delta);
         updateView();
+    }
+
+    // ============================================================
+    //  Миниатюры изображений
+    // ============================================================
+
+    private JComponent buildImageComponent(String base64) {
+        try {
+            String clean = base64 == null ? "" : base64.trim();
+            int comma = clean.indexOf(',');
+            if (clean.startsWith("data:") && comma > 0) {
+                clean = clean.substring(comma + 1);
+            }
+            byte[] bytes = Base64.getDecoder().decode(clean);
+            BufferedImage img = ImageIO.read(new ByteArrayInputStream(bytes));
+            if (img == null) return null;
+
+            int w = img.getWidth();
+            int h = img.getHeight();
+            if (w <= 0 || h <= 0) return null;
+
+            double scale = Math.min((double) THUMB_MAX_W / w, (double) THUMB_MAX_H / h);
+            if (scale > 1.0) scale = 1.0;
+            int dw = Math.max(1, (int) Math.round(w * scale));
+            int dh = Math.max(1, (int) Math.round(h * scale));
+
+            BufferedImage scaled = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = scaled.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING,
+                    RenderingHints.VALUE_RENDER_QUALITY);
+            g.drawImage(img, 0, 0, dw, dh, null);
+            g.dispose();
+
+            ImageIcon thumbIcon = new ImageIcon(scaled);
+            ImageIcon fullIcon = new ImageIcon(img);
+
+            JLabel lbl = new JLabel(thumbIcon);
+            lbl.setBorder(BorderFactory.createLineBorder(new Color(180, 180, 180)));
+            lbl.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            lbl.setToolTipText("Нажмите, чтобы открыть изображение (" + w + "×" + h + ")");
+            lbl.addMouseListener(new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    showImageDialog(fullIcon, w, h);
+                }
+            });
+            return lbl;
+        } catch (Exception ex) {
+            System.err.println("LlmChatMessagePanel: ошибка декодирования изображения: "
+                    + ex.getMessage());
+            return null;
+        }
+    }
+
+    private void showImageDialog(ImageIcon fullIcon, int w, int h) {
+        JLabel label = new JLabel(fullIcon);
+        JScrollPane scroll = new JScrollPane(label);
+        scroll.setPreferredSize(new Dimension(
+                Math.min(w + 40, 1000),
+                Math.min(h + 40, 700)));
+
+        JDialog dlg = new JDialog(SwingUtilities.getWindowAncestor(this),
+                "Изображение " + w + "×" + h, Dialog.ModalityType.MODELESS);
+        dlg.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        dlg.setContentPane(scroll);
+        dlg.pack();
+        dlg.setLocationRelativeTo(this);
+        dlg.setVisible(true);
     }
 
     // ============================================================
@@ -425,10 +537,6 @@ public final class LlmChatMessagePanel extends JPanel {
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
-    /**
-     * Для отправки на ВК из сообщения «📤 На ВК» — удаляем блоки кода
-     * (их можно отправить отдельной кнопкой у каждого блока).
-     */
     private static String stripCodeBlocksForVk(String md) {
         if (md == null || md.isEmpty()) return "";
         StringBuilder out = new StringBuilder();

@@ -7,6 +7,7 @@ import ru.miacomsoft.server.llm.PromptPresetStore;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.tts.GovorilkaService;
 
+import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.TitledBorder;
@@ -19,12 +20,16 @@ import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -35,6 +40,9 @@ public final class LlmPanel extends JPanel {
     private static final int KEEPALIVE_INTERVAL_MS = 3 * 60 * 1000;
     private static final String FRAGMENT_END_MARKER = "\n\n[конец фрагмента]\n\n";
     private static final int BOTTOM_THRESHOLD_PX = 40;
+
+    private static final int ENTRY_THUMB_MAX_W = 300;
+    private static final int ENTRY_THUMB_MAX_H = 200;
 
     private final TranscriptServer server;
 
@@ -68,6 +76,7 @@ public final class LlmPanel extends JPanel {
 
     private final List<EntryRow> entryRows = new ArrayList<>();
     private final List<EntryRow> selectionOrder = new ArrayList<>();
+    private final Map<String, ImageIcon> imageThumbCache = new HashMap<>();
 
     // ---- Правая панель (чат) ----
     private JPanel chatMessagesPanel;
@@ -144,10 +153,6 @@ public final class LlmPanel extends JPanel {
         }
     }
 
-    /**
-     * Вызывается ServerGUI после закрытия SettingsDialog с OK — нужно,
-     * чтобы перечитать keep-alive / auto-read и перезапустить таймеры/пинг.
-     */
     public void onExternalSettingsChanged() {
         if (server.isOllamaKeepAlive()) {
             pingModelNow();
@@ -563,6 +568,7 @@ public final class LlmPanel extends JPanel {
         selectionOrder.remove(row);
         entryRows.remove(row);
         entriesPanel.remove(row);
+        if (row.entry != null) imageThumbCache.remove(row.entry.getId());
         entriesPanel.revalidate();
         entriesPanel.repaint();
     }
@@ -612,6 +618,7 @@ public final class LlmPanel extends JPanel {
         }
         entryRows.clear();
         selectionOrder.clear();
+        imageThumbCache.clear();
         entriesPanel.removeAll();
         entriesPanel.revalidate();
         entriesPanel.repaint();
@@ -687,11 +694,12 @@ public final class LlmPanel extends JPanel {
 
     private void sendSelectedToVk() {
         List<EntryRow> list = new ArrayList<>(selectionOrder);
-        list.removeIf(r -> r == null || !entryRows.contains(r));
+        list.removeIf(r -> r == null || !entryRows.contains(r) || r.entry.isImage());
 
         if (list.isEmpty()) {
             JOptionPane.showMessageDialog(this,
-                    "Нет выбранных сообщений для отправки на ВК.",
+                    "Нет выбранных текстовых сообщений для отправки на ВК "
+                            + "(изображения на клавиатуру не отправляются).",
                     "Информация", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -706,11 +714,11 @@ public final class LlmPanel extends JPanel {
 
     private void speakSelected() {
         List<EntryRow> list = new ArrayList<>(selectionOrder);
-        list.removeIf(r -> r == null || !entryRows.contains(r));
+        list.removeIf(r -> r == null || !entryRows.contains(r) || r.entry.isImage());
 
         if (list.isEmpty()) {
             JOptionPane.showMessageDialog(this,
-                    "Нет выбранных сообщений для озвучивания.",
+                    "Нет выбранных текстовых сообщений для озвучивания.",
                     "Информация", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -727,11 +735,6 @@ public final class LlmPanel extends JPanel {
     //  Виртуальная клавиатура — единая точка отправки
     // ============================================================
 
-    /**
-     * Вся отправка текста на ВК идёт через окно ВК (TranscriptServer.sendTextToVk).
-     * Здесь только обрабатываем результат: при CONFIG_INVALID показываем
-     * предупреждение и открываем вкладку настроек ВК.
-     */
     private void sendTextToVk(String text) {
         if (text == null || text.trim().isEmpty()) return;
 
@@ -819,11 +822,11 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Перефразирование (автономное, БЕЗ истории, НЕ пишет в чат)
+    //  Перефразирование (только для текстовых записей)
     // ============================================================
 
     private void rephraseSingle(EntryRow row) {
-        if (row == null || row.isRephrasing()) return;
+        if (row == null || row.isRephrasing() || row.entry.isImage()) return;
 
         if (row.entry.isSentToLlm()) {
             int confirm = JOptionPane.showConfirmDialog(this,
@@ -842,14 +845,17 @@ public final class LlmPanel extends JPanel {
     private void rephraseSelectedGroup() {
         List<EntryRow> selected = new ArrayList<>();
         for (EntryRow r : selectionOrder) {
-            if (r != null && entryRows.contains(r) && !r.entry.isSentToLlm()) {
+            if (r != null && entryRows.contains(r)
+                    && !r.entry.isSentToLlm()
+                    && !r.entry.isImage()) {
                 selected.add(r);
             }
         }
         if (selected.size() < 2) {
             JOptionPane.showMessageDialog(this,
-                    "Выберите минимум 2 сообщения (чекбоксом или кликом по тексту), "
-                            + "чтобы объединить их и перефразировать.",
+                    "Выберите минимум 2 текстовых сообщения (чекбоксом или кликом по тексту), "
+                            + "чтобы объединить их и перефразировать. "
+                            + "Изображения не участвуют в перефразировании.",
                     "Информация", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -1025,7 +1031,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Отправка в LLM (ЧАТ С ИСТОРИЕЙ)
+    //  Отправка в LLM (ЧАТ С ИСТОРИЕЙ + ИЗОБРАЖЕНИЯ)
     // ============================================================
 
     private void sendSelectedToLlm() {
@@ -1052,9 +1058,36 @@ public final class LlmPanel extends JPanel {
         }
 
         StringBuilder userPrompt = new StringBuilder();
-        for (int i = 0; i < selected.size(); i++) {
-            if (i > 0) userPrompt.append("\n\n");
-            userPrompt.append(selected.get(i).entry.getText());
+        StringBuilder display = new StringBuilder();
+        List<String> images = new ArrayList<>();
+        int imgCount = 0;
+
+        for (EntryRow r : selected) {
+            if (r.entry.isImage()) {
+                if (r.entry.getImageBase64() != null && !r.entry.getImageBase64().isEmpty()) {
+                    images.add(r.entry.getImageBase64());
+                    imgCount++;
+                }
+            } else {
+                if (userPrompt.length() > 0) {
+                    userPrompt.append("\n\n");
+                    display.append("\n\n");
+                }
+                userPrompt.append(r.entry.getText());
+                display.append(r.entry.getText());
+            }
+        }
+
+        if (imgCount > 0) {
+            if (display.length() > 0) display.append("\n");
+            display.append("🖼️ Изображений: ").append(imgCount);
+        }
+
+        if (userPrompt.length() == 0 && images.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Выбранные сообщения не содержат ни текста, ни доступных изображений.",
+                    "Внимание", JOptionPane.WARNING_MESSAGE);
+            return;
         }
 
         for (EntryRow r : selected) {
@@ -1063,7 +1096,10 @@ public final class LlmPanel extends JPanel {
         }
         clearSelection();
 
-        sendChatRequest(userPrompt.toString(), null, userPrompt.toString());
+        sendChatRequest(
+                userPrompt.toString(),
+                images.isEmpty() ? null : images,
+                display.toString());
     }
 
     private void sendManualChat() {
@@ -1104,7 +1140,10 @@ public final class LlmPanel extends JPanel {
         chatPendingAttachments.clear();
         updateChatAttachmentsUI();
 
-        sendChatRequest(prompt.toString(), images, display.toString());
+        sendChatRequest(
+                prompt.toString(),
+                images.isEmpty() ? null : images,
+                display.toString());
     }
 
     private void sendChatRequest(String userText, List<String> images, String displayText) {
@@ -1138,7 +1177,7 @@ public final class LlmPanel extends JPanel {
 
         final List<OllamaClient.ChatMessage> historySnapshot = new ArrayList<>(chatHistory);
 
-        addChatBubble(LlmChatMessagePanel.Role.USER, finalDisplay);
+        addChatBubble(LlmChatMessagePanel.Role.USER, finalDisplay, finalImages);
         activeAssistantPanel = addChatBubble(LlmChatMessagePanel.Role.ASSISTANT, "");
         synchronized (activeResponseBuffer) { activeResponseBuffer.setLength(0); }
         chatDirty = false;
@@ -1257,7 +1296,13 @@ public final class LlmPanel extends JPanel {
     // ============================================================
 
     private LlmChatMessagePanel addChatBubble(LlmChatMessagePanel.Role role, String text) {
-        LlmChatMessagePanel panel = new LlmChatMessagePanel(role, text, this::sendTextToVk);
+        return addChatBubble(role, text, null);
+    }
+
+    private LlmChatMessagePanel addChatBubble(LlmChatMessagePanel.Role role, String text,
+                                              List<String> imagesBase64) {
+        LlmChatMessagePanel panel =
+                new LlmChatMessagePanel(role, text, imagesBase64, this::sendTextToVk);
         panel.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         if (chatMessagesPanel.getComponentCount() > 0) {
@@ -1467,6 +1512,70 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
+    //  Загрузка миниатюры для EntryRow
+    // ============================================================
+
+    private ImageIcon getEntryThumbnail(TranscriptEntry entry) {
+        String id = entry.getId();
+        if (imageThumbCache.containsKey(id)) {
+            return imageThumbCache.get(id);
+        }
+
+        Image img = loadEntryImage(entry);
+        if (img == null) {
+            imageThumbCache.put(id, null);
+            return null;
+        }
+
+        int w = img.getWidth(null);
+        int h = img.getHeight(null);
+        if (w <= 0 || h <= 0) {
+            imageThumbCache.put(id, null);
+            return null;
+        }
+
+        double scale = Math.min(
+                (double) ENTRY_THUMB_MAX_W / w,
+                (double) ENTRY_THUMB_MAX_H / h);
+        if (scale > 1.0) scale = 1.0;
+
+        int dw = Math.max(1, (int) Math.round(w * scale));
+        int dh = Math.max(1, (int) Math.round(h * scale));
+
+        BufferedImage scaled = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = scaled.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.setRenderingHint(RenderingHints.KEY_RENDERING,
+                RenderingHints.VALUE_RENDER_QUALITY);
+        g.drawImage(img, 0, 0, dw, dh, null);
+        g.dispose();
+
+        ImageIcon icon = new ImageIcon(scaled);
+        imageThumbCache.put(id, icon);
+        return icon;
+    }
+
+    private Image loadEntryImage(TranscriptEntry entry) {
+        try {
+            if (entry.getImagePath() != null && !entry.getImagePath().isEmpty()) {
+                File f = new File(entry.getImagePath());
+                if (f.exists() && f.isFile()) {
+                    return ImageIO.read(f);
+                }
+            }
+            if (entry.getImageBase64() != null && !entry.getImageBase64().isEmpty()) {
+                byte[] bytes = Base64.getDecoder().decode(entry.getImageBase64());
+                return ImageIO.read(new ByteArrayInputStream(bytes));
+            }
+        } catch (Exception e) {
+            System.err.println("LlmPanel: ошибка загрузки изображения (entry="
+                    + entry.getId() + "): " + e.getMessage());
+        }
+        return null;
+    }
+
+    // ============================================================
     //  Строка списка распознанных сообщений
     // ============================================================
 
@@ -1520,6 +1629,13 @@ public final class LlmPanel extends JPanel {
             timeLabel.setForeground(Color.GRAY);
             leftTop.add(timeLabel);
 
+            if (entry.isImage()) {
+                JLabel imgBadge = new JLabel("🖼");
+                imgBadge.setFont(new Font("SansSerif", Font.PLAIN, 11));
+                imgBadge.setForeground(new Color(0, 100, 200));
+                leftTop.add(imgBadge);
+            }
+
             sentLabel = new JLabel("✓ отправлено");
             sentLabel.setFont(new Font("SansSerif", Font.ITALIC, 10));
             sentLabel.setForeground(new Color(46, 125, 50));
@@ -1549,21 +1665,31 @@ public final class LlmPanel extends JPanel {
             actions.add(copyBtn);
 
             sendVkBtn = new JButton("📤");
-            sendVkBtn.setToolTipText("Отправить это сообщение на виртуальную клавиатуру");
             sendVkBtn.setFocusPainted(false);
             sendVkBtn.setContentAreaFilled(false);
             sendVkBtn.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
             sendVkBtn.setForeground(new Color(0, 120, 200));
-            sendVkBtn.addActionListener(e -> sendTextToVk(entry.getText()));
+            if (entry.isImage()) {
+                sendVkBtn.setEnabled(false);
+                sendVkBtn.setToolTipText("Изображение нельзя отправить на виртуальную клавиатуру");
+            } else {
+                sendVkBtn.setToolTipText("Отправить это сообщение на виртуальную клавиатуру");
+                sendVkBtn.addActionListener(e -> sendTextToVk(entry.getText()));
+            }
             actions.add(sendVkBtn);
 
             speakBtn = new JButton("🔊");
-            speakBtn.setToolTipText("Озвучить это сообщение");
             speakBtn.setFocusPainted(false);
             speakBtn.setContentAreaFilled(false);
             speakBtn.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
             speakBtn.setForeground(new Color(46, 125, 50));
-            speakBtn.addActionListener(e -> server.speakText(entry.getText()));
+            if (entry.isImage()) {
+                speakBtn.setEnabled(false);
+                speakBtn.setToolTipText("Изображение нельзя озвучить");
+            } else {
+                speakBtn.setToolTipText("Озвучить это сообщение");
+                speakBtn.addActionListener(e -> server.speakText(entry.getText()));
+            }
             actions.add(speakBtn);
 
             rephraseSingleBtn = new JButton("🔁");
@@ -1600,17 +1726,7 @@ public final class LlmPanel extends JPanel {
             top.add(actions, BorderLayout.EAST);
             add(top, BorderLayout.NORTH);
 
-            textArea = new JTextArea(entry.getText());
-            textArea.setFont(new Font("SansSerif", Font.PLAIN, 13));
-            textArea.setLineWrap(true);
-            textArea.setWrapStyleWord(true);
-            textArea.setEditable(false);
-            textArea.setOpaque(false);
-            textArea.setBorder(BorderFactory.createEmptyBorder(1, 4, 1, 4));
-            textArea.setRows(Math.min(4, Math.max(1, entry.getText().length() / 60 + 1)));
-            textArea.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            textArea.setToolTipText("Клик — выбрать/снять выбор");
-
+            // ---- Клик по строке = выбор ----
             MouseAdapter toggle = new MouseAdapter() {
                 @Override public void mouseClicked(MouseEvent e) {
                     if (e.getButton() != MouseEvent.BUTTON1) return;
@@ -1618,10 +1734,49 @@ public final class LlmPanel extends JPanel {
                     setSelected(!isSelected());
                 }
             };
-            textArea.addMouseListener(toggle);
-            addMouseListener(toggle);
 
-            add(textArea, BorderLayout.CENTER);
+            if (entry.isImage()) {
+                // Центр: миниатюра + подпись
+                JPanel imgWrap = new JPanel(new BorderLayout(6, 4));
+                imgWrap.setOpaque(false);
+                imgWrap.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+
+                ImageIcon thumb = getEntryThumbnail(entry);
+                if (thumb != null) {
+                    JLabel picLabel = new JLabel(thumb);
+                    picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
+                    picLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    picLabel.setToolTipText("Клик — выбрать/снять выбор");
+                    picLabel.addMouseListener(toggle);
+                    imgWrap.add(picLabel, BorderLayout.WEST);
+                }
+
+                JLabel descLabel = new JLabel(entry.getText()
+                        + (entry.getImageWidth() > 0 && entry.getImageHeight() > 0
+                        ? "  ·  " + entry.getImageWidth() + "×" + entry.getImageHeight() + " px"
+                        : ""));
+                descLabel.setFont(new Font("SansSerif", Font.ITALIC, 12));
+                descLabel.setForeground(new Color(80, 80, 80));
+                imgWrap.add(descLabel, BorderLayout.CENTER);
+
+                add(imgWrap, BorderLayout.CENTER);
+                textArea = null;
+            } else {
+                textArea = new JTextArea(entry.getText());
+                textArea.setFont(new Font("SansSerif", Font.PLAIN, 13));
+                textArea.setLineWrap(true);
+                textArea.setWrapStyleWord(true);
+                textArea.setEditable(false);
+                textArea.setOpaque(false);
+                textArea.setBorder(BorderFactory.createEmptyBorder(1, 4, 1, 4));
+                textArea.setRows(Math.min(4, Math.max(1, entry.getText().length() / 60 + 1)));
+                textArea.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                textArea.setToolTipText("Клик — выбрать/снять выбор");
+                textArea.addMouseListener(toggle);
+                add(textArea, BorderLayout.CENTER);
+            }
+
+            addMouseListener(toggle);
 
             updateSentState();
             refreshRowState();
@@ -1653,6 +1808,7 @@ public final class LlmPanel extends JPanel {
 
         void refreshRowState() {
             boolean sent = entry.isSentToLlm();
+            boolean isImg = entry.isImage();
 
             if (rephrasing && checkBox.isSelected()) {
                 checkBox.setSelected(false);
@@ -1661,10 +1817,10 @@ public final class LlmPanel extends JPanel {
 
             checkBox.setEnabled(!sent && !rephrasing);
             sentLabel.setVisible(sent && !rephrasing);
-            rephrasingLabel.setVisible(rephrasing);
+            rephrasingLabel.setVisible(rephrasing && !isImg);
 
-            rephraseSingleBtn.setEnabled(!rephrasing);
-            rephraseGroupBtn.setEnabled(!rephrasing);
+            rephraseSingleBtn.setEnabled(!rephrasing && !isImg);
+            rephraseGroupBtn.setEnabled(!rephrasing && !isImg);
             deleteBtn.setEnabled(!rephrasing);
 
             updateSelectionVisual();
@@ -1674,16 +1830,16 @@ public final class LlmPanel extends JPanel {
             boolean sel = checkBox.isSelected();
             if (rephrasing) {
                 setBackground(new Color(225, 225, 225));
-                textArea.setForeground(new Color(120, 120, 120));
+                if (textArea != null) textArea.setForeground(new Color(120, 120, 120));
             } else if (entry.isSentToLlm()) {
                 setBackground(new Color(240, 240, 240));
-                textArea.setForeground(new Color(150, 150, 150));
+                if (textArea != null) textArea.setForeground(new Color(150, 150, 150));
             } else if (sel) {
                 setBackground(new Color(232, 244, 255));
-                textArea.setForeground(new Color(0, 0, 140));
+                if (textArea != null) textArea.setForeground(new Color(0, 0, 140));
             } else {
                 setBackground(Color.WHITE);
-                textArea.setForeground(Color.BLACK);
+                if (textArea != null) textArea.setForeground(Color.BLACK);
             }
             revalidate();
             repaint();
@@ -1692,6 +1848,7 @@ public final class LlmPanel extends JPanel {
         void updateSentState() { refreshRowState(); }
 
         void updateText() {
+            if (textArea == null) return;
             textArea.setText(entry.getText());
             textArea.setRows(Math.min(6, Math.max(1, entry.getText().length() / 60 + 1)));
             refreshRowState();

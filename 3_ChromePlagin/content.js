@@ -1,8 +1,9 @@
-// content.js - Multi-Block Text Copier (v2)
+// content.js - Multi-Block Text Copier (v2.1)
+// + Выделение области курсором → скриншот → копирование в буфер и отправка на сервер
 (function () {
   'use strict';
 
-  // ========== НАСТРОЙКИ (загружаются из chrome.storage.local) ==========
+  // ========== НАСТРОЙКИ ==========
   const settings = {
     serverUrl: 'http://192.168.15.3:8080',
     authorName: 'ChromeExtension',
@@ -13,6 +14,14 @@
   let isElementSelectionMode = false;
   let highlightedElement = null;
   let originalCursor = '';
+
+  // ========== РЕЖИМ ВЫДЕЛЕНИЯ ОБЛАСТИ ==========
+  let isAreaSelectionMode = false;
+  let areaOverlay = null;
+  let areaRectEl = null;
+  let areaDragging = false;
+  let areaStartX = 0;
+  let areaStartY = 0;
 
   // ========== ЗАГРУЗКА НАСТРОЕК ==========
   function loadSettings(callback) {
@@ -27,7 +36,6 @@
     );
   }
 
-  // Реакция на смену настроек из popup — без перезагрузки страницы
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
 
@@ -41,6 +49,7 @@
       } else if (wasEnabled && !settings.enabled) {
         console.log('⏹ Multi-Block Text Copier: плагин ВЫКЛЮЧЕН');
         if (isElementSelectionMode) stopElementSelection();
+        if (isAreaSelectionMode) stopAreaSelection();
       }
     }
     if (changes.serverUrl) {
@@ -57,7 +66,8 @@
     console.log('   • Q + W  /  Й + Ц — скопировать блоки (описание + код)');
     console.log('   • T / Е           — скопировать блоки (дубль)');
     console.log('   • R / К           — выбрать элемент на странице');
-    console.log('   • Esc             — отменить выбор элемента');
+    console.log('   • S / Ы           — выделить область и отправить как картинку');
+    console.log('   • Esc             — отменить выбор/выделение');
     console.log('   • Ctrl + Shift + Y — скопировать блоки (глобальная команда)');
     console.log(`   📡 Сервер: ${settings.serverUrl}`);
     console.log(`   🏷 Имя источника: ${settings.authorName}`);
@@ -162,6 +172,7 @@
       console.log('ℹ️ Плагин выключен — выбор элемента недоступен.');
       return;
     }
+    if (isAreaSelectionMode) stopAreaSelection();
     if (isElementSelectionMode) {
       stopElementSelection();
       return;
@@ -258,6 +269,204 @@
     if (typeof el.className === 'string') return el.className;
     if (el.className && typeof el.className.baseVal === 'string') return el.className.baseVal;
     return '';
+  }
+
+  // ========== РЕЖИМ ВЫДЕЛЕНИЯ ОБЛАСТИ (СКРИНШОТ) ==========
+  function startAreaSelection() {
+    if (!settings.enabled) {
+      console.log('ℹ️ Плагин выключен — выделение области недоступно.');
+      return;
+    }
+    if (isElementSelectionMode) stopElementSelection();
+    if (isAreaSelectionMode) {
+      stopAreaSelection();
+      return;
+    }
+
+    isAreaSelectionMode = true;
+    originalCursor = document.body.style.cursor;
+    document.body.style.cursor = 'crosshair';
+
+    areaOverlay = document.createElement('div');
+    areaOverlay.style.cssText =
+      'position:fixed;left:0;top:0;width:100vw;height:100vh;' +
+      'z-index:2147483647;cursor:crosshair;background:rgba(0,0,0,0.03);' +
+      'user-select:none;';
+    document.documentElement.appendChild(areaOverlay);
+
+    areaRectEl = document.createElement('div');
+    areaRectEl.style.cssText =
+      'position:fixed;display:none;pointer-events:none;z-index:2147483648;' +
+      'border:2px dashed #ff4444;background:rgba(255,68,68,0.15);box-sizing:border-box;';
+    document.documentElement.appendChild(areaRectEl);
+
+    areaOverlay.addEventListener('mousedown', onAreaMouseDown);
+    document.addEventListener('mousemove', onAreaMouseMove, true);
+    document.addEventListener('mouseup', onAreaMouseUp, true);
+    document.addEventListener('keydown', onAreaKeyDown, true);
+
+    console.log('📷 Режим выделения области АКТИВИРОВАН (зажмите ЛКМ и растяните прямоугольник)');
+  }
+
+  function onAreaMouseDown(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    areaDragging = true;
+    areaStartX = e.clientX;
+    areaStartY = e.clientY;
+    areaRectEl.style.left = areaStartX + 'px';
+    areaRectEl.style.top = areaStartY + 'px';
+    areaRectEl.style.width = '0px';
+    areaRectEl.style.height = '0px';
+    areaRectEl.style.display = 'block';
+  }
+
+  function onAreaMouseMove(e) {
+    if (!areaDragging) return;
+    const x = Math.min(areaStartX, e.clientX);
+    const y = Math.min(areaStartY, e.clientY);
+    const w = Math.abs(e.clientX - areaStartX);
+    const h = Math.abs(e.clientY - areaStartY);
+    areaRectEl.style.left = x + 'px';
+    areaRectEl.style.top = y + 'px';
+    areaRectEl.style.width = w + 'px';
+    areaRectEl.style.height = h + 'px';
+  }
+
+  function onAreaMouseUp(e) {
+    if (!areaDragging) return;
+    areaDragging = false;
+
+    const x1 = Math.min(areaStartX, e.clientX);
+    const y1 = Math.min(areaStartY, e.clientY);
+    const x2 = Math.max(areaStartX, e.clientX);
+    const y2 = Math.max(areaStartY, e.clientY);
+
+    const rect = {
+      x: Math.max(0, x1),
+      y: Math.max(0, y1),
+      w: Math.max(0, x2 - x1),
+      h: Math.max(0, y2 - y1)
+    };
+
+    // Сначала убираем оверлей, чтобы он не попал в скриншот
+    cleanupAreaSelection();
+
+    if (rect.w < 5 || rect.h < 5) {
+      console.log('📷 Область слишком маленькая — отмена.');
+      return;
+    }
+
+    // Даём браузеру перерисовать страницу без оверлея
+    setTimeout(() => captureAreaAndSend(rect), 60);
+  }
+
+  function onAreaKeyDown(e) {
+    if (e.key === 'Escape' && isAreaSelectionMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      stopAreaSelection();
+    }
+  }
+
+  function cleanupAreaSelection() {
+    isAreaSelectionMode = false;
+    areaDragging = false;
+
+    if (areaOverlay) {
+      areaOverlay.removeEventListener('mousedown', onAreaMouseDown);
+      areaOverlay.remove();
+      areaOverlay = null;
+    }
+    if (areaRectEl) {
+      areaRectEl.remove();
+      areaRectEl = null;
+    }
+
+    document.removeEventListener('mousemove', onAreaMouseMove, true);
+    document.removeEventListener('mouseup', onAreaMouseUp, true);
+    document.removeEventListener('keydown', onAreaKeyDown, true);
+
+    if (document.body) document.body.style.cursor = originalCursor;
+  }
+
+  function stopAreaSelection() {
+    if (!isAreaSelectionMode) return;
+    cleanupAreaSelection();
+    console.log('📷 Режим выделения области ОТКЛЮЧЕН');
+  }
+
+  function captureAreaAndSend(rect) {
+    const dpr = window.devicePixelRatio || 1;
+
+    chrome.runtime.sendMessage(
+      {
+        action: 'captureArea',
+        rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+        dpr: dpr
+      },
+      (resp) => {
+        if (chrome.runtime.lastError) {
+          console.warn('⚠️ captureArea: ' + chrome.runtime.lastError.message);
+          return;
+        }
+        if (!resp || !resp.ok) {
+          console.warn('❌ Не удалось захватить область:', resp && resp.error);
+          return;
+        }
+
+        const base64 = resp.base64;
+        const w = resp.width;
+        const h = resp.height;
+
+        console.log(`📷 Область захвачена: ${w}×${h} (${base64.length} симв. base64)`);
+
+        // 1) Попытка скопировать в буфер обмена как картинку
+        try {
+          if (typeof ClipboardItem !== 'undefined' &&
+              navigator.clipboard &&
+              navigator.clipboard.write) {
+            const bin = atob(base64);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            const blob = new Blob([arr], { type: 'image/png' });
+            navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+              .then(() => console.log('📋 Картинка скопирована в буфер обмена'))
+              .catch((err) => console.warn('⚠️ Не удалось скопировать картинку в буфер:', err));
+          }
+        } catch (e) {
+          console.warn('⚠️ Clipboard API error:', e);
+        }
+
+        // 2) Отправка на сервер
+        if (!settings.enabled) {
+          console.log('ℹ️ Плагин выключен — картинка на сервер не отправлена.');
+          return;
+        }
+
+        chrome.runtime.sendMessage(
+          {
+            action: 'sendImageToServer',
+            serverUrl: settings.serverUrl,
+            authorName: settings.authorName,
+            base64: base64,
+            width: w,
+            height: h
+          },
+          (r) => {
+            if (chrome.runtime.lastError) {
+              console.warn('⚠️ sendImageToServer:', chrome.runtime.lastError.message);
+              return;
+            }
+            if (r && r.ok) {
+              console.log(`✅ Сервер принял изображение (${w}×${h})`);
+            } else {
+              console.warn('❌ Сервер не принял изображение:', r && r.error);
+            }
+          }
+        );
+      }
+    );
   }
 
   // ========== КОНВЕРТАЦИЯ HTML → ТЕКСТ ==========
@@ -458,6 +667,7 @@
 
       this.elementSelectionKeys = new Set(['r', 'R', 'к', 'К']);
       this.copyBlockKeys = new Set(['t', 'T', 'е', 'Е']);
+      this.areaSelectionKeys = new Set(['s', 'S', 'ы', 'Ы']);
 
       this.onKeyDown = this.handleKeyDown.bind(this);
       document.addEventListener('keydown', this.onKeyDown);
@@ -468,6 +678,14 @@
       if (this.isInputField(event.target)) return;
 
       const key = event.key;
+
+      // S / Ы — режим выделения области (скриншот)
+      if (this.areaSelectionKeys.has(key)) {
+        event.preventDefault();
+        event.stopPropagation();
+        startAreaSelection();
+        return;
+      }
 
       // R / К — режим выбора элемента
       if (this.elementSelectionKeys.has(key)) {
@@ -552,4 +770,6 @@
   window.multiBlockCopyBlocks = copyBlocks;
   window.multiBlockStartSelection = startElementSelection;
   window.multiBlockStopSelection = stopElementSelection;
+  window.multiBlockStartAreaSelection = startAreaSelection;
+  window.multiBlockStopAreaSelection = stopAreaSelection;
 })();

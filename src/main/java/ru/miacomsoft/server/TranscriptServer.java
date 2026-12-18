@@ -8,9 +8,9 @@ import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.tts.GovorilkaService;
 import ru.miacomsoft.server.vk.VirtualKeyboardService;
-import ru.miacomsoft.server.vk.VirtualKeyboardWindow; // NEW
+import ru.miacomsoft.server.vk.VirtualKeyboardWindow;
 
-import java.awt.Window; // NEW
+import java.awt.Window;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -22,13 +22,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.security.CodeSource;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -36,6 +39,7 @@ public class TranscriptServer {
     private static final int PORT = 8080;
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final Path LLM_CONFIG_PATH = Paths.get("llm_config.json");
+    private static final Path IMAGES_DIR = Paths.get("images");
 
     private static final String OLD_DEFAULT_SYSTEM_PROMPT =
             "Ты — корректор текста, полученного после распознавания речи (ASR). "
@@ -74,7 +78,7 @@ public class TranscriptServer {
     private GovorilkaService govorilkaService;
 
     // ---- Виртуальная клавиатура ----
-    private volatile String  vkTransportType = "COM";       // "COM" | "WIFI"
+    private volatile String  vkTransportType = "COM";
     private volatile String  vkComPort       = "";
     private volatile String  vkWifiIp        = "192.168.131.196";
     private volatile int     vkWifiPort      = 8200;
@@ -83,7 +87,7 @@ public class TranscriptServer {
     private volatile boolean vkIdeMode        = false;
     private volatile boolean vkHumanTyping    = false;
     private VirtualKeyboardService vkService;
-    private VirtualKeyboardWindow vkWindow;   // NEW (создаётся лениво)
+    private VirtualKeyboardWindow vkWindow;
 
     // ---- Слушатели ----
     public interface FinalEntryListener {
@@ -96,7 +100,6 @@ public class TranscriptServer {
         this.clients = new ConcurrentHashMap<>();
         loadLlmConfig();
 
-        // Общий сервис озвучки
         govorilkaService = new GovorilkaService();
         govorilkaService.updateConfig(
                 getEffectiveGovorilkaExePath(),
@@ -105,7 +108,6 @@ public class TranscriptServer {
                 govorilkaPitch,
                 govorilkaVolume);
 
-        // Сервис виртуальной клавиатуры
         vkService = new VirtualKeyboardService();
         vkService.setListener(new VirtualKeyboardService.Listener() {
             @Override
@@ -166,8 +168,6 @@ public class TranscriptServer {
     public String getOllamaSystemPrompt() { return ollamaSystemPrompt; }
     public boolean isOllamaKeepAlive() { return ollamaKeepAlive; }
 
-    // ---- Старые перегрузки ----
-
     public void setOllamaConfig(String url, String model, String systemPrompt) {
         setOllamaConfig(url, model,
                 this.ollamaRephraseUrl, this.ollamaRephraseSameUrl,
@@ -181,8 +181,6 @@ public class TranscriptServer {
                 this.ollamaRephraseModel, this.ollamaRephraseSameModel,
                 systemPrompt, keepAlive);
     }
-
-    // ---- Полная перегрузка ----
 
     public void setOllamaConfig(String url, String model,
                                 String rephraseUrl, boolean rephraseSameUrl,
@@ -356,16 +354,8 @@ public class TranscriptServer {
         saveLlmConfig();
     }
 
-    // ----- NEW: окно виртуальной клавиатуры -----
-
-    /** Текущее окно ВК (может быть null, если ещё ни разу не открывали). */
     public VirtualKeyboardWindow getVkWindow() { return vkWindow; }
 
-    /**
-     * Возвращает окно ВК, создавая его при необходимости.
-     * Параметр owner используется только при создании; если null —
-     * берётся главное окно сервера (ServerGUI), если и его нет — null.
-     */
     public VirtualKeyboardWindow getOrCreateVkWindow(Window owner) {
         if (vkWindow == null) {
             Window w = owner != null ? owner : gui;
@@ -374,7 +364,6 @@ public class TranscriptServer {
         return vkWindow;
     }
 
-    /** Показать (и при необходимости создать) окно ВК. */
     public void showVkWindow(Window owner) {
         VirtualKeyboardWindow w = getOrCreateVkWindow(owner);
         if (!w.isVisible()) w.setVisible(true);
@@ -382,32 +371,13 @@ public class TranscriptServer {
         w.requestFocus();
     }
 
-    /**
-     * Результат попытки отправить текст на виртуальную клавиатуру.
-     * Используется вызывающими панелями для показа сообщения/открытия настроек.
-     */
     public enum VkSendStatus {
-        /** Текст добавлен в окно и отправлен/дополнен в сервис. */
         OK,
-        /** Пустой текст — ничего не делаем. */
         EMPTY_TEXT,
-        /** Сервис ВК не инициализирован (не должно случаться). */
         NO_SERVICE,
-        /** Не заданы параметры транспорта (COM-порт или WiFi IP). */
         CONFIG_INVALID
     }
 
-    /**
-     * ЕДИНАЯ точка входа для всей отправки текста на виртуальную клавиатуру.
-     *
-     *   • проверяет текст и корректность настроек транспорта;
-     *   • открывает (или показывает) немодальное окно ВК;
-     *   • добавляет фрагмент в поле ввода окна и в сервис (через
-     *     VirtualKeyboardWindow.appendText), который пересчитывает ETA.
-     *
-     * @param text  фрагмент текста для печати
-     * @param owner окно-владелец для показа диалога ВК (может быть null)
-     */
     public VkSendStatus sendTextToVk(String text, Window owner) {
         if (text == null || text.trim().isEmpty()) {
             return VkSendStatus.EMPTY_TEXT;
@@ -416,13 +386,12 @@ public class TranscriptServer {
             return VkSendStatus.NO_SERVICE;
         }
 
-        // Проверяем параметры транспорта (та же логика, что в VirtualKeyboardSettingsPanel).
         String transport = vkTransportType;
         if ("COM".equalsIgnoreCase(transport)) {
             if (vkComPort == null || vkComPort.isEmpty()) {
                 return VkSendStatus.CONFIG_INVALID;
             }
-        } else { // WIFI
+        } else {
             if (vkWifiIp == null || vkWifiIp.trim().isEmpty()) {
                 return VkSendStatus.CONFIG_INVALID;
             }
@@ -470,7 +439,6 @@ public class TranscriptServer {
             govorilkaVolume = clamp(obj.optInt("govorilkaVolume", govorilkaVolume), 0, 100);
             govorilkaAutoRead = obj.optBoolean("govorilkaAutoRead", govorilkaAutoRead);
 
-            // Виртуальная клавиатура
             vkTransportType = obj.optString("vkTransportType", vkTransportType);
             vkComPort = obj.optString("vkComPort", vkComPort);
             vkWifiIp = obj.optString("vkWifiIp", vkWifiIp);
@@ -548,7 +516,7 @@ public class TranscriptServer {
         if (vkService != null) {
             try { vkService.shutdown(); } catch (Exception ignored) {}
         }
-        if (vkWindow != null) { // NEW
+        if (vkWindow != null) {
             try { vkWindow.dispose(); } catch (Exception ignored) {}
             vkWindow = null;
         }
@@ -649,10 +617,11 @@ public class TranscriptServer {
         private String processMessage(String message) {
             String timestamp = LocalDateTime.now().format(TIME_FORMATTER);
 
-            boolean isPartial = message.startsWith("[PARTIAL]");
+            boolean isPartial    = message.startsWith("[PARTIAL]");
             boolean isRecognized = message.startsWith("[RECOGNIZED]");
+            boolean isImage      = message.startsWith("[IMAGE]");
 
-            if (!isPartial && !isRecognized) {
+            if (!isPartial && !isRecognized && !isImage) {
                 return "ERROR: Unknown message type";
             }
 
@@ -664,6 +633,10 @@ public class TranscriptServer {
 
             ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
             session.updateActivity();
+
+            if (isImage) {
+                return handleImage(clientName, text, timestamp);
+            }
 
             if (isRecognized) {
                 TranscriptEntry finalEntry = new TranscriptEntry(text, timestamp, false);
@@ -698,6 +671,77 @@ public class TranscriptServer {
             String text = message.substring(secondBracket + 1);
             return text != null ? text.trim() : null;
         }
+    }
+
+    // ============================================================
+    //  Обработка изображений
+    // ============================================================
+
+    private String handleImage(String clientName, String base64, String timestamp) {
+        try {
+            String clean = base64 == null ? "" : base64.trim();
+            // На случай префикса data:image/png;base64,
+            int comma = clean.indexOf(',');
+            if (clean.startsWith("data:") && comma > 0) {
+                clean = clean.substring(comma + 1);
+            }
+
+            byte[] bytes = Base64.getDecoder().decode(clean);
+            if (bytes.length == 0) {
+                return "ERROR: Empty image";
+            }
+
+            Files.createDirectories(IMAGES_DIR);
+
+            String safeClient = clientName.replaceAll("[^A-Za-z0-9._-]", "_");
+            String safeTs = timestamp.replace(':', '-');
+            String fileName = safeTs + "_" + safeClient + "_" + UUID.randomUUID() + ".png";
+            Path file = IMAGES_DIR.resolve(fileName);
+            Files.write(file, bytes, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+
+            int[] dims = readPngDimensions(bytes);
+            int w = dims != null ? dims[0] : 0;
+            int h = dims != null ? dims[1] : 0;
+
+            String text = "[Изображение: " + fileName + "]";
+            TranscriptEntry entry = new TranscriptEntry(
+                    text, timestamp, clean, file.toAbsolutePath().toString(), w, h);
+
+            ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
+            session.updateActivity();
+
+            if (gui != null) {
+                gui.addFinalTextWithEntry(clientName, entry);
+            }
+            notifyFinalEntry(clientName, entry);
+
+            return "OK: Image (" + w + "x" + h + ")";
+        } catch (Exception e) {
+            System.err.println("Ошибка обработки изображения: " + e.getMessage());
+            return "ERROR: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Чтение ширины/высоты из PNG-заголовка (IHDR).
+     * PNG signature: 8 байт, затем 4 байта длины (13), 4 байта "IHDR",
+     * затем 4 байта width, 4 байта height (big-endian).
+     */
+    private static int[] readPngDimensions(byte[] bytes) {
+        if (bytes == null || bytes.length < 24) return null;
+        // Проверка сигнатуры PNG: 89 50 4E 47 0D 0A 1A 0A
+        if ((bytes[0] & 0xFF) != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G') {
+            return null;
+        }
+        int width = ((bytes[16] & 0xFF) << 24)
+                | ((bytes[17] & 0xFF) << 16)
+                | ((bytes[18] & 0xFF) << 8)
+                | (bytes[19] & 0xFF);
+        int height = ((bytes[20] & 0xFF) << 24)
+                | ((bytes[21] & 0xFF) << 16)
+                | ((bytes[22] & 0xFF) << 8)
+                | (bytes[23] & 0xFF);
+        return new int[] { width, height };
     }
 
     public static void main(String[] args) {
