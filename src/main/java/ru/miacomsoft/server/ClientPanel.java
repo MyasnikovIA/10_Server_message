@@ -2,6 +2,7 @@ package ru.miacomsoft.server;
 
 import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
+import ru.miacomsoft.server.vk.VirtualKeyboardService;
 
 import javax.swing.*;
 import java.awt.*;
@@ -14,6 +15,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 public class ClientPanel extends JPanel {
+    private final TranscriptServer server;
     private String clientName;
     private ClientSession session;
     private JPanel entriesPanel;
@@ -23,15 +25,18 @@ public class ClientPanel extends JPanel {
     private JButton selectAllButton;
     private JButton deselectAllButton;
     private JButton copySelectedButton;
+    private JButton copySelectedToVkButton;
+    private JButton speakSelectedButton;
     private JButton deleteSelectedButton;
     private JButton clearAllButton;
     private JLabel selectionOrderLabel;
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss");
     private String lastCopiedText = "";
 
-    public ClientPanel(String clientName, ClientSession session) {
+    public ClientPanel(String clientName, ClientSession session, TranscriptServer server) {
         this.clientName = clientName;
         this.session = session;
+        this.server = server;
         initUI();
         refresh();
     }
@@ -78,6 +83,20 @@ public class ClientPanel extends JPanel {
         copySelectedButton.setForeground(Color.WHITE);
         copySelectedButton.addActionListener(e -> copySelectedEntries());
         buttonPanel.add(copySelectedButton);
+
+        copySelectedToVkButton = new JButton("📤 На ВК");
+        copySelectedToVkButton.setFont(new Font("Arial", Font.PLAIN, 10));
+        copySelectedToVkButton.setBackground(new Color(0, 120, 200));
+        copySelectedToVkButton.setForeground(Color.WHITE);
+        copySelectedToVkButton.setToolTipText("Отправить выбранные сообщения на виртуальную клавиатуру");
+        copySelectedToVkButton.addActionListener(e -> sendSelectedToVk());
+        buttonPanel.add(copySelectedToVkButton);
+
+        speakSelectedButton = new JButton("🔊 Озвучить");
+        speakSelectedButton.setFont(new Font("Arial", Font.PLAIN, 10));
+        speakSelectedButton.setToolTipText("Озвучить выбранные сообщения");
+        speakSelectedButton.addActionListener(e -> speakSelected());
+        buttonPanel.add(speakSelectedButton);
 
         deleteSelectedButton = new JButton("🗑 Удалить выбранные");
         deleteSelectedButton.setFont(new Font("Arial", Font.PLAIN, 10));
@@ -181,9 +200,7 @@ public class ClientPanel extends JPanel {
         JCheckBox checkBox = new JCheckBox();
         checkBox.setSelected(entry.isSelected());
         checkBox.setBackground(panel.getBackground());
-        checkBox.addActionListener(e -> {
-            toggleEntrySelection(entry);
-        });
+        checkBox.addActionListener(e -> toggleEntrySelection(entry));
         leftPanel.add(checkBox, BorderLayout.WEST);
 
         JLabel orderLabel = new JLabel("");
@@ -206,7 +223,51 @@ public class ClientPanel extends JPanel {
         timeLabel.setBorder(BorderFactory.createEmptyBorder(0, 5, 0, 0));
         leftPanel.add(timeLabel, BorderLayout.EAST);
 
-        panel.add(leftPanel, BorderLayout.NORTH);
+        // ---- Мини-кнопки на записи: копировать / на ВК / озвучить ----
+        JPanel actionsPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 2, 0));
+        actionsPanel.setBackground(panel.getBackground());
+
+        JButton copyBtn = new JButton("📋");
+        copyBtn.setToolTipText("Копировать текст записи");
+        copyBtn.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        copyBtn.setFocusPainted(false);
+        copyBtn.setContentAreaFilled(false);
+        copyBtn.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+        copyBtn.setForeground(new Color(80, 80, 80));
+        copyBtn.addActionListener(e -> {
+            copyToClipboard(entry.getText());
+            lastCopiedText = entry.getText();
+            statusLabel.setText("Активен | ✅ Запись скопирована");
+        });
+        actionsPanel.add(copyBtn);
+
+        JButton vkBtn = new JButton("📤");
+        vkBtn.setToolTipText("Отправить текст записи на виртуальную клавиатуру");
+        vkBtn.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        vkBtn.setFocusPainted(false);
+        vkBtn.setContentAreaFilled(false);
+        vkBtn.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+        vkBtn.setForeground(new Color(0, 120, 200));
+        vkBtn.setEnabled(!entry.isPartial());
+        vkBtn.addActionListener(e -> sendEntryToVk(entry));
+        actionsPanel.add(vkBtn);
+
+        JButton speakBtn = new JButton("🔊");
+        speakBtn.setToolTipText("Озвучить текст записи");
+        speakBtn.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        speakBtn.setFocusPainted(false);
+        speakBtn.setContentAreaFilled(false);
+        speakBtn.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+        speakBtn.setForeground(new Color(46, 125, 50));
+        speakBtn.setEnabled(!entry.isPartial());
+        speakBtn.addActionListener(e -> speakText(entry.getText()));
+        actionsPanel.add(speakBtn);
+
+        JPanel topPanel = new JPanel(new BorderLayout(5, 0));
+        topPanel.setBackground(panel.getBackground());
+        topPanel.add(leftPanel, BorderLayout.CENTER);
+        topPanel.add(actionsPanel, BorderLayout.EAST);
+        panel.add(topPanel, BorderLayout.NORTH);
 
         JTextArea textArea = new JTextArea(entry.getText());
         textArea.setFont(new Font("Arial", Font.PLAIN, 13));
@@ -272,9 +333,7 @@ public class ClientPanel extends JPanel {
             statusLabel.setText("Активен | Записей: " + session.getEntries().size() +
                     " | Выбрано: " + count + " | ✅ Буфер обновлен");
 
-            Timer timer = new Timer(2000, e -> {
-                refresh();
-            });
+            Timer timer = new Timer(2000, e -> refresh());
             timer.setRepeats(false);
             timer.start();
         }
@@ -318,8 +377,7 @@ public class ClientPanel extends JPanel {
         if (text.isEmpty()) {
             JOptionPane.showMessageDialog(this,
                     "Нет выбранных записей для копирования",
-                    "Информация",
-                    JOptionPane.INFORMATION_MESSAGE);
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
 
@@ -330,8 +388,34 @@ public class ClientPanel extends JPanel {
                 .count();
         JOptionPane.showMessageDialog(this,
                 "Скопировано " + count + " записей в порядке выбора",
-                "Успех",
-                JOptionPane.INFORMATION_MESSAGE);
+                "Успех", JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    private void sendSelectedToVk() {
+        String text = session.getSelectedTextWithPrefix(clientName);
+        if (text.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Нет выбранных записей для отправки на ВК",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        sendTextToVk(text);
+    }
+
+    private void speakSelected() {
+        List<TranscriptEntry> selected = session.getSelectedEntriesInOrder();
+        if (selected.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Нет выбранных записей для озвучивания",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < selected.size(); i++) {
+            if (i > 0) sb.append("\n\n");
+            sb.append(selected.get(i).getText());
+        }
+        speakText(sb.toString());
     }
 
     private void deleteSelectedEntries() {
@@ -342,26 +426,21 @@ public class ClientPanel extends JPanel {
         if (selected.isEmpty()) {
             JOptionPane.showMessageDialog(this,
                     "Нет выбранных записей для удаления",
-                    "Информация",
-                    JOptionPane.INFORMATION_MESSAGE);
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
 
         int confirm = JOptionPane.showConfirmDialog(this,
                 "Удалить " + selected.size() + " выбранных записей?",
-                "Подтверждение",
-                JOptionPane.YES_NO_OPTION);
+                "Подтверждение", JOptionPane.YES_NO_OPTION);
 
         if (confirm == JOptionPane.YES_OPTION) {
             for (TranscriptEntry entry : selected) {
-                session.getSelectedEntriesInOrder().remove(entry);
-            }
-            session.getEntries().removeAll(selected);
-
-            if (session.getCurrentPartialEntry() != null &&
-                    selected.contains(session.getCurrentPartialEntry())) {
-                session.setCurrentPartialEntry(null);
-                partialLabel.setText("");
+                if (session.getCurrentPartialEntry() == entry) {
+                    session.setCurrentPartialEntry(null);
+                    partialLabel.setText("");
+                }
+                session.removeEntry(entry);
             }
 
             lastCopiedText = "";
@@ -385,19 +464,12 @@ public class ClientPanel extends JPanel {
             refresh();
 
             statusLabel.setText("Активен | ✅ История очищена");
-            Timer timer = new Timer(2000, e -> {
-                refresh();
-            });
+            Timer timer = new Timer(2000, e -> refresh());
             timer.setRepeats(false);
             timer.start();
         }
     }
 
-    /**
-     * Финальная запись приходит уже готовым объектом из TranscriptServer
-     * (тот же, что уходит в LlmPanel). Мы только кладём её в session
-     * (заменяя partial, если он есть) и обновляем UI.
-     */
     public void addFinalText(TranscriptEntry finalEntry) {
         SwingUtilities.invokeLater(() -> {
             boolean wasPartialSelected = false;
@@ -462,5 +534,32 @@ public class ClientPanel extends JPanel {
     private void copyToClipboard(String text) {
         StringSelection selection = new StringSelection(text);
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(selection, null);
+    }
+
+    // ============================================================
+    //  Виртуальная клавиатура / озвучка
+    // ============================================================
+
+    private void sendEntryToVk(TranscriptEntry entry) {
+        if (entry == null || entry.getText() == null || entry.getText().isEmpty()) return;
+        sendTextToVk(entry.getText());
+    }
+
+    private void sendTextToVk(String text) {
+        VirtualKeyboardService vk = server.getVkService();
+        if (vk == null) {
+            JOptionPane.showMessageDialog(this,
+                    "Сервис виртуальной клавиатуры не инициализирован",
+                    "Ошибка", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        vk.submit(text);
+        statusLabel.setText("Активен | 📤 Отправлено на ВК");
+    }
+
+    private void speakText(String text) {
+        if (text == null || text.isBlank()) return;
+        server.speakText(text);
+        statusLabel.setText("Активен | 🔊 Озвучивается");
     }
 }

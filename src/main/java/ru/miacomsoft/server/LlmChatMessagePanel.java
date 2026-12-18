@@ -7,33 +7,36 @@ import java.awt.*;
 import java.awt.datatransfer.StringSelection;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Панель одного сообщения в чате LLM (USER / ASSISTANT).
  *
  * Сообщение разбивается на сегменты:
  *   • текстовые (JTextPane с HTML);
- *   • блоки кода (шапка с кнопкой «📋 Код» + JTextPane с <pre>).
+ *   • блоки кода (шапка с кнопками «📋 Код» и «📤» + JTextPane с <pre>).
  *
- * Кнопка «📋 Код» расположена рядом с каждым блоком кода.
- * При потоковом обновлении, если структура сегментов не изменилась,
- * обновляется только содержимое (без пересоздания компонентов).
+ * Кнопки «📋 Копировать текст» / «📤 На ВК» расположены внизу карточки.
+ * vkSender может быть null — тогда кнопки отправки на ВК не показываются.
  */
 public final class LlmChatMessagePanel extends JPanel {
 
     public enum Role { USER, ASSISTANT }
 
     private final Role role;
+    private final Consumer<String> vkSender;
     private final JPanel card;
     private final JPanel contentPanel;
     private final JButton copyAllBtn;
+    private final JButton sendAllToVkBtn;
 
     private final StringBuilder content = new StringBuilder();
     private final List<Segment> lastSegments = new ArrayList<>();
     private final List<JComponent> lastComponents = new ArrayList<>();
 
-    public LlmChatMessagePanel(Role role, String initialText) {
+    public LlmChatMessagePanel(Role role, String initialText, Consumer<String> vkSender) {
         this.role = role;
+        this.vkSender = vkSender;
         this.content.append(initialText == null ? "" : initialText);
 
         setLayout(new BorderLayout());
@@ -52,7 +55,7 @@ public final class LlmChatMessagePanel extends JPanel {
 
         card.add(contentPanel, BorderLayout.CENTER);
 
-        // ---- Нижняя панель действий (только «Копировать весь текст») ----
+        // ---- Нижняя панель действий ----
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
         actions.setOpaque(false);
         actions.setBorder(new EmptyBorder(6, 0, 0, 0));
@@ -65,11 +68,34 @@ public final class LlmChatMessagePanel extends JPanel {
         });
         actions.add(copyAllBtn);
 
+        sendAllToVkBtn = createIconButton("📤 На ВК", "Отправить текст сообщения на виртуальную клавиатуру");
+        sendAllToVkBtn.setForeground(new Color(0, 120, 200));
+        sendAllToVkBtn.addActionListener(e -> {
+            if (vkSender == null) return;
+            String text = stripCodeBlocksForVk(content.toString());
+            if (text == null || text.isBlank()) {
+                JOptionPane.showMessageDialog(this,
+                        "В сообщении нет обычного текста для отправки (только блоки кода).",
+                        "На ВК", JOptionPane.INFORMATION_MESSAGE);
+                return;
+            }
+            vkSender.accept(text);
+            sendAllToVkBtn.setText("✔");
+            new Timer(1000, ev -> sendAllToVkBtn.setText("📤 На ВК")).start();
+        });
+        actions.add(sendAllToVkBtn);
+        sendAllToVkBtn.setVisible(vkSender != null);
+
         card.add(actions, BorderLayout.SOUTH);
 
         add(card, BorderLayout.CENTER);
 
         updateView();
+    }
+
+    // Совместимость со старым вызовом (без vkSender)
+    public LlmChatMessagePanel(Role role, String initialText) {
+        this(role, initialText, null);
     }
 
     public Role getRole() {
@@ -124,7 +150,6 @@ public final class LlmChatMessagePanel extends JPanel {
         List<Segment> segments = parseSegments(md);
 
         if (sameStructure(segments, lastSegments)) {
-            // Обновляем содержимое существующих компонентов
             for (int i = 0; i < segments.size(); i++) {
                 Segment seg = segments.get(i);
                 JComponent comp = lastComponents.get(i);
@@ -135,7 +160,6 @@ public final class LlmChatMessagePanel extends JPanel {
                 }
             }
         } else {
-            // Полная пересборка
             contentPanel.removeAll();
             lastComponents.clear();
 
@@ -207,7 +231,6 @@ public final class LlmChatMessagePanel extends JPanel {
         panel.setOpaque(false);
         panel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200), 1, true));
 
-        // ---- Шапка: язык/строки + кнопка «📋 Код» ----
         JPanel header = new JPanel(new BorderLayout(4, 0));
         header.setBackground(new Color(235, 235, 235));
         header.setBorder(new EmptyBorder(2, 6, 2, 6));
@@ -216,6 +239,9 @@ public final class LlmChatMessagePanel extends JPanel {
         label.setFont(new Font("SansSerif", Font.PLAIN, 11));
         label.setForeground(new Color(80, 80, 80));
         header.add(label, BorderLayout.WEST);
+
+        JPanel headerButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 2, 0));
+        headerButtons.setOpaque(false);
 
         JButton copyCodeBtn = createIconButton("📋 Код", "Копировать этот блок кода");
         copyCodeBtn.addActionListener(e -> {
@@ -226,16 +252,30 @@ public final class LlmChatMessagePanel extends JPanel {
                 new Timer(1000, ev -> copyCodeBtn.setText("📋 Код")).start();
             }
         });
-        header.add(copyCodeBtn, BorderLayout.EAST);
+        headerButtons.add(copyCodeBtn);
+
+        JButton sendCodeToVkBtn = createIconButton("📤", "Отправить блок кода на виртуальную клавиатуру");
+        sendCodeToVkBtn.setForeground(new Color(0, 120, 200));
+        sendCodeToVkBtn.addActionListener(e -> {
+            if (vkSender == null) return;
+            Segment current = getCurrentSegmentFor(panel);
+            if (current != null && current.text != null && !current.text.isEmpty()) {
+                vkSender.accept(current.text);
+                sendCodeToVkBtn.setText("✔");
+                new Timer(1000, ev -> sendCodeToVkBtn.setText("📤")).start();
+            }
+        });
+        sendCodeToVkBtn.setVisible(vkSender != null);
+        headerButtons.add(sendCodeToVkBtn);
+
+        header.add(headerButtons, BorderLayout.EAST);
 
         panel.add(header, BorderLayout.NORTH);
 
-        // ---- Тело блока кода ----
         JTextPane codePane = createTextPane();
         codePane.setBackground(new Color(245, 245, 245));
         panel.add(codePane, BorderLayout.CENTER);
 
-        // Сохраняем ссылки через client properties, чтобы потом обновлять
         panel.putClientProperty("label", label);
         panel.putClientProperty("codePane", codePane);
 
@@ -249,7 +289,6 @@ public final class LlmChatMessagePanel extends JPanel {
         JTextPane codePane = (JTextPane) panel.getClientProperty("codePane");
         if (label == null || codePane == null) return;
 
-        // Обновляем сам сегмент (нужно для кнопки копирования)
         panel.putClientProperty("segment", seg);
 
         int lines = seg.text.isEmpty() ? 0 : seg.text.split("\n", -1).length;
@@ -307,7 +346,6 @@ public final class LlmChatMessagePanel extends JPanel {
             String trimmed = line.trim();
             if (trimmed.startsWith("```")) {
                 if (!inCode) {
-                    // Начало блока кода: сбрасываем накопленный текст
                     if (textBuf.length() > 0) {
                         String t = textBuf.toString();
                         if (!t.trim().isEmpty()) {
@@ -319,7 +357,6 @@ public final class LlmChatMessagePanel extends JPanel {
                     codeLang = trimmed.length() > 3 ? trimmed.substring(3).trim() : "";
                     codeBuf = new StringBuilder();
                 } else {
-                    // Конец блока кода
                     result.add(new Segment(true,
                             codeBuf == null ? "" : codeBuf.toString(), codeLang));
                     codeBuf = null;
@@ -337,7 +374,6 @@ public final class LlmChatMessagePanel extends JPanel {
         }
 
         if (inCode) {
-            // Незакрытый блок кода — до конца текста
             result.add(new Segment(true,
                     codeBuf == null ? "" : codeBuf.toString(), codeLang));
         } else if (textBuf.length() > 0) {
@@ -387,6 +423,25 @@ public final class LlmChatMessagePanel extends JPanel {
     private static String escapeHtml(String s) {
         if (s == null) return "";
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    /**
+     * Для отправки на ВК из сообщения «📤 На ВК» — удаляем блоки кода
+     * (их можно отправить отдельной кнопкой у каждого блока).
+     */
+    private static String stripCodeBlocksForVk(String md) {
+        if (md == null || md.isEmpty()) return "";
+        StringBuilder out = new StringBuilder();
+        String[] lines = md.split("\n", -1);
+        boolean inCode = false;
+        for (String line : lines) {
+            if (line.trim().startsWith("```")) {
+                inCode = !inCode;
+                continue;
+            }
+            if (!inCode) out.append(line).append("\n");
+        }
+        return out.toString().trim();
     }
 
     // ============================================================

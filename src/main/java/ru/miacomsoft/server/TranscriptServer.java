@@ -6,6 +6,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.json.JSONObject;
 import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
+import ru.miacomsoft.server.tts.GovorilkaService;
+import ru.miacomsoft.server.vk.VirtualKeyboardService;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -67,6 +69,18 @@ public class TranscriptServer {
     private volatile int govorilkaPitch = 50;
     private volatile int govorilkaVolume = 100;
     private volatile boolean govorilkaAutoRead = false;
+    private GovorilkaService govorilkaService;
+
+    // ---- Виртуальная клавиатура ----
+    private volatile String  vkTransportType = "COM";       // "COM" | "WIFI"
+    private volatile String  vkComPort       = "";
+    private volatile String  vkWifiIp        = "192.168.131.196";
+    private volatile int     vkWifiPort      = 8200;
+    private volatile int     vkSpeed         = 70;
+    private volatile boolean vkHomeAfterEnter = false;
+    private volatile boolean vkIdeMode        = false;
+    private volatile boolean vkHumanTyping    = false;
+    private VirtualKeyboardService vkService;
 
     // ---- Слушатели ----
     public interface FinalEntryListener {
@@ -78,6 +92,31 @@ public class TranscriptServer {
     public TranscriptServer() {
         this.clients = new ConcurrentHashMap<>();
         loadLlmConfig();
+
+        // Общий сервис озвучки
+        govorilkaService = new GovorilkaService();
+        govorilkaService.updateConfig(
+                getEffectiveGovorilkaExePath(),
+                govorilkaVoice,
+                govorilkaSpeed,
+                govorilkaPitch,
+                govorilkaVolume);
+
+        // Сервис виртуальной клавиатуры
+        vkService = new VirtualKeyboardService();
+        vkService.setListener(new VirtualKeyboardService.Listener() {
+            @Override
+            public void onFinished() {
+                if (gui != null) gui.onVkStateChanged();
+            }
+            @Override
+            public void onError(String message) {
+                if (gui != null) gui.onVkError(message);
+            }
+        });
+        vkService.updateConfig(
+                vkTransportType, vkComPort, vkWifiIp, vkWifiPort,
+                vkSpeed, vkHomeAfterEnter, vkIdeMode, vkHumanTyping);
     }
 
     public void addFinalEntryListener(FinalEntryListener listener) {
@@ -168,6 +207,8 @@ public class TranscriptServer {
     public int getGovorilkaVolume() { return govorilkaVolume; }
     public boolean isGovorilkaAutoRead() { return govorilkaAutoRead; }
 
+    public GovorilkaService getGovorilkaService() { return govorilkaService; }
+
     public void setGovorilkaAutoRead(boolean autoRead) {
         this.govorilkaAutoRead = autoRead;
         saveLlmConfig();
@@ -180,12 +221,28 @@ public class TranscriptServer {
         this.govorilkaSpeed = clamp(speed, 0, 100);
         this.govorilkaPitch = clamp(pitch, 0, 100);
         this.govorilkaVolume = clamp(volume, 0, 100);
+        if (govorilkaService != null) {
+            govorilkaService.updateConfig(
+                    getEffectiveGovorilkaExePath(),
+                    govorilkaVoice,
+                    govorilkaSpeed,
+                    govorilkaPitch,
+                    govorilkaVolume);
+        }
         saveLlmConfig();
     }
 
     public void setGovorilkaVoice(String voice) {
         if (voice != null) {
             this.govorilkaVoice = voice.trim();
+            if (govorilkaService != null) {
+                govorilkaService.updateConfig(
+                        getEffectiveGovorilkaExePath(),
+                        govorilkaVoice,
+                        govorilkaSpeed,
+                        govorilkaPitch,
+                        govorilkaVolume);
+            }
             saveLlmConfig();
         }
     }
@@ -231,6 +288,72 @@ public class TranscriptServer {
     }
 
     // ============================================================
+    //  Озвучка (обёртки)
+    // ============================================================
+
+    public void speakText(String text) {
+        if (text == null || text.isBlank()) return;
+        if (govorilkaService != null) govorilkaService.speak(text);
+    }
+
+    public void speakText(String text, Runnable onDone) {
+        if (text == null || text.isBlank()) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        if (govorilkaService != null) govorilkaService.speak(text, onDone);
+    }
+
+    public void stopSpeaking() {
+        if (govorilkaService != null) govorilkaService.stop();
+    }
+
+    public boolean isSpeaking() {
+        return govorilkaService != null && govorilkaService.isSpeaking();
+    }
+
+    // ============================================================
+    //  Виртуальная клавиатура
+    // ============================================================
+
+    public String getVkTransportType()  { return vkTransportType; }
+    public String getVkComPort()        { return vkComPort; }
+    public String getVkWifiIp()         { return vkWifiIp; }
+    public int    getVkWifiPort()       { return vkWifiPort; }
+    public int    getVkSpeed()          { return vkSpeed; }
+    public boolean isVkHomeAfterEnter() { return vkHomeAfterEnter; }
+    public boolean isVkIdeMode()        { return vkIdeMode; }
+    public boolean isVkHumanTyping()    { return vkHumanTyping; }
+
+    public VirtualKeyboardService getVkService() { return vkService; }
+
+    public void setVkConfig(String transportType,
+                            String comPort,
+                            String wifiIp,
+                            int wifiPort,
+                            int speed,
+                            boolean homeAfterEnter,
+                            boolean ideMode,
+                            boolean humanTyping) {
+        if (transportType != null) this.vkTransportType = transportType;
+        if (comPort != null)       this.vkComPort = comPort;
+        if (wifiIp != null)        this.vkWifiIp = wifiIp;
+        this.vkWifiPort = wifiPort;
+        this.vkSpeed = clamp(speed, 1, 1000);
+        this.vkHomeAfterEnter = homeAfterEnter;
+        this.vkIdeMode = ideMode;
+        this.vkHumanTyping = humanTyping;
+
+        if (vkService != null) {
+            vkService.updateConfig(
+                    this.vkTransportType, this.vkComPort, this.vkWifiIp,
+                    this.vkWifiPort, this.vkSpeed, this.vkHomeAfterEnter,
+                    this.vkIdeMode, this.vkHumanTyping);
+        }
+        saveLlmConfig();
+    }
+
+    // ============================================================
     //  Загрузка / сохранение llm_config.json
     // ============================================================
 
@@ -264,6 +387,16 @@ public class TranscriptServer {
             govorilkaVolume = clamp(obj.optInt("govorilkaVolume", govorilkaVolume), 0, 100);
             govorilkaAutoRead = obj.optBoolean("govorilkaAutoRead", govorilkaAutoRead);
 
+            // Виртуальная клавиатура
+            vkTransportType = obj.optString("vkTransportType", vkTransportType);
+            vkComPort = obj.optString("vkComPort", vkComPort);
+            vkWifiIp = obj.optString("vkWifiIp", vkWifiIp);
+            vkWifiPort = obj.optInt("vkWifiPort", vkWifiPort);
+            vkSpeed = clamp(obj.optInt("vkSpeed", vkSpeed), 1, 1000);
+            vkHomeAfterEnter = obj.optBoolean("vkHomeAfterEnter", vkHomeAfterEnter);
+            vkIdeMode = obj.optBoolean("vkIdeMode", vkIdeMode);
+            vkHumanTyping = obj.optBoolean("vkHumanTyping", vkHumanTyping);
+
             if (migrated) {
                 saveLlmConfig();
                 System.out.println("llm_config.json: системный промпт мигрирован на ассистентский");
@@ -292,6 +425,15 @@ public class TranscriptServer {
             obj.put("govorilkaVolume", govorilkaVolume);
             obj.put("govorilkaAutoRead", govorilkaAutoRead);
 
+            obj.put("vkTransportType", vkTransportType);
+            obj.put("vkComPort", vkComPort);
+            obj.put("vkWifiIp", vkWifiIp);
+            obj.put("vkWifiPort", vkWifiPort);
+            obj.put("vkSpeed", vkSpeed);
+            obj.put("vkHomeAfterEnter", vkHomeAfterEnter);
+            obj.put("vkIdeMode", vkIdeMode);
+            obj.put("vkHumanTyping", vkHumanTyping);
+
             Files.writeString(LLM_CONFIG_PATH, obj.toString(2), StandardCharsets.UTF_8);
         } catch (Exception e) {
             System.err.println("Ошибка сохранения llm_config.json: " + e.getMessage());
@@ -317,6 +459,12 @@ public class TranscriptServer {
 
     public void stop() {
         if (server != null) server.stop(0);
+        if (govorilkaService != null) {
+            try { govorilkaService.stop(); } catch (Exception ignored) {}
+        }
+        if (vkService != null) {
+            try { vkService.shutdown(); } catch (Exception ignored) {}
+        }
         if (gui != null) gui.dispose();
     }
 

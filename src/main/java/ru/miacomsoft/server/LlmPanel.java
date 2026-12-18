@@ -8,6 +8,7 @@ import ru.miacomsoft.server.llm.PromptPresetDialog;
 import ru.miacomsoft.server.llm.PromptPresetStore;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.tts.GovorilkaService;
+import ru.miacomsoft.server.vk.VirtualKeyboardService;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -30,34 +31,6 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * Вкладка «🤖 LLM» в ServerGUI.
- *
- * Слева (WEST): панель источников (LlmDeviceFilterPanel) с чекбоксами.
- *   При выключении источника новые сообщения от него не добавляются
- *   в список LLM. При повторном включении пропущенные сообщения
- *   НЕ подгружаются — добавляются только новые, пришедшие после включения.
- *
- * Центральная часть — JSplitPane:
- *   Левая панель:
- *     • основное поле промпта (для чата);
- *     • кнопки-пресеты;
- *     • список финальных сообщений (хронологически);
- *     • клик по тексту / чекбоксу — toggle выбора;
- *     • на каждой строке: 📋 / 🔁 / 🔀 / ✕;
- *     • кнопки: «Все неотправленные», «Снять выбор», «Очистить распознанные»,
- *       «▶ Отправить в LLM», «■ Стоп», «🗑 Удалить выбранные».
- *   Правая панель (чат LLM):
- *     • шапка: ⚙ Ollama, ⚙ Govorilka, ☑ Автоозвучка, 🔊 Озвучить,
- *       ⏹ Стоп озвучки, 🗑 Очистить историю чата, 📋 ответ, 📋 код;
- *     • область сообщений (карточки USER/ASSISTANT, потоковое обновление);
- *     • снизу: 📎, поле ввода, Send + Стоп.
- *
- * ВАЖНО:
- *   • «▶ Отправить в LLM» и ручной ввод — ДИАЛОГ С ИСТОРИЕЙ (chatHistory).
- *   • Перефразирование (🔁 / 🔀) — автономный одиночный запрос БЕЗ истории.
- *   • При автоозвучке токены LLM → GovorilkaService (блоки кода не озвучиваются).
- */
 public final class LlmPanel extends JPanel {
 
     private static final String REPHRASE_SYSTEM_PROMPT =
@@ -69,7 +42,6 @@ public final class LlmPanel extends JPanel {
     private final TranscriptServer server;
 
     // ---- Озвучка ----
-    private final GovorilkaService govorilka = new GovorilkaService();
     private JButton speakLastBtn;
     private JButton stopSpeechBtn;
     private JButton govorilkaSettingsBtn;
@@ -94,6 +66,8 @@ public final class LlmPanel extends JPanel {
     private JButton clearRecognizedBtn;
     private JButton deleteSelectedBtn;
     private JButton sendBtn;
+    private JButton sendSelectedToVkBtn;
+    private JButton speakSelectedBtn;
     private JButton stopBtn;
 
     private final List<EntryRow> entryRows = new ArrayList<>();
@@ -111,6 +85,8 @@ public final class LlmPanel extends JPanel {
     private JButton clearChatBtn;
     private JButton copyLastBtn;
     private JButton copyLastCodeBtn;
+    private JButton sendLastToVkBtn;
+    private JButton sendLastCodeToVkBtn;
     private JLabel responseStatusLabel;
 
     private final List<ChatAttachment> chatPendingAttachments = new ArrayList<>();
@@ -161,7 +137,10 @@ public final class LlmPanel extends JPanel {
         speechMonitorTimer.start();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            try { govorilka.stop(); } catch (Exception ignored) {}
+            try {
+                GovorilkaService gs = server.getGovorilkaService();
+                if (gs != null) gs.stop();
+            } catch (Exception ignored) {}
         }, "llm-govorilka-shutdown"));
 
         if (server.isOllamaKeepAlive()) {
@@ -179,12 +158,7 @@ public final class LlmPanel extends JPanel {
         setBorder(new EmptyBorder(8, 8, 8, 8));
 
         deviceFilterPanel = new LlmDeviceFilterPanel();
-        // ВАЖНО: при повторном включении источника НЕ подгружаем пропущенные
-        // сообщения — новые сообщения будут добавляться через FinalEntryListener
-        // по мере поступления, пока галочка включена.
-        deviceFilterPanel.setListener((clientName, enabled) -> {
-            // no-op: не вызываем refreshEntriesFromServer() при enabled=true
-        });
+        deviceFilterPanel.setListener((clientName, enabled) -> { /* no-op */ });
 
         innerSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
                 buildLeftPanel(), buildRightChatPanel());
@@ -292,6 +266,19 @@ public final class LlmPanel extends JPanel {
         sendBtn.addActionListener(e -> sendSelectedToLlm());
         btnPanel.add(sendBtn);
 
+        sendSelectedToVkBtn = new JButton("📤 Выбранные на ВК");
+        sendSelectedToVkBtn.setBackground(new Color(0, 120, 200));
+        sendSelectedToVkBtn.setForeground(Color.WHITE);
+        sendSelectedToVkBtn.setToolTipText(
+                "Отправить выбранные распознанные сообщения на виртуальную клавиатуру");
+        sendSelectedToVkBtn.addActionListener(e -> sendSelectedToVk());
+        btnPanel.add(sendSelectedToVkBtn);
+
+        speakSelectedBtn = new JButton("🔊 Озвучить выбранные");
+        speakSelectedBtn.setToolTipText("Озвучить выбранные распознанные сообщения");
+        speakSelectedBtn.addActionListener(e -> speakSelected());
+        btnPanel.add(speakSelectedBtn);
+
         stopBtn = new JButton("■ Стоп");
         stopBtn.setBackground(new Color(197, 32, 32));
         stopBtn.setForeground(Color.WHITE);
@@ -356,10 +343,22 @@ public final class LlmPanel extends JPanel {
         copyLastBtn.addActionListener(e -> copyLastResponse());
         header.add(copyLastBtn);
 
+        sendLastToVkBtn = new JButton("📤 Ответ на ВК");
+        sendLastToVkBtn.setToolTipText("Отправить последний ответ LLM на виртуальную клавиатуру");
+        sendLastToVkBtn.setForeground(new Color(0, 120, 200));
+        sendLastToVkBtn.addActionListener(e -> sendLastResponseToVk());
+        header.add(sendLastToVkBtn);
+
         copyLastCodeBtn = new JButton("📋 Копировать код");
         copyLastCodeBtn.setToolTipText("Копировать блок кода из последнего ответа LLM");
         copyLastCodeBtn.addActionListener(e -> showCopyCodePopup());
         header.add(copyLastCodeBtn);
+
+        sendLastCodeToVkBtn = new JButton("📤 Код на ВК");
+        sendLastCodeToVkBtn.setToolTipText("Отправить блок кода из последнего ответа LLM на ВК");
+        sendLastCodeToVkBtn.setForeground(new Color(0, 120, 200));
+        sendLastCodeToVkBtn.addActionListener(e -> showSendCodeToVkPopup());
+        header.add(sendLastCodeToVkBtn);
 
         right.add(header, BorderLayout.NORTH);
 
@@ -627,7 +626,7 @@ public final class LlmPanel extends JPanel {
             chatClient.cancel();
             chatClient = null;
         }
-        try { govorilka.stop(); } catch (Exception ignored) {}
+        server.stopSpeaking();
 
         activeAssistantPanel = null;
         synchronized (activeResponseBuffer) { activeResponseBuffer.setLength(0); }
@@ -664,7 +663,7 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Копирование выбранных в порядке выбора
+    //  Копирование / отправка выбранных
     // ============================================================
 
     private void copySelectedInOrder(EntryRow fallbackRow) {
@@ -683,6 +682,109 @@ public final class LlmPanel extends JPanel {
         if (sb.length() == 0) return;
         Toolkit.getDefaultToolkit().getSystemClipboard()
                 .setContents(new StringSelection(sb.toString()), null);
+    }
+
+    private void sendSelectedToVk() {
+        List<EntryRow> list = new ArrayList<>(selectionOrder);
+        list.removeIf(r -> r == null || !entryRows.contains(r));
+
+        if (list.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Нет выбранных сообщений для отправки на ВК.",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append("\n\n");
+            sb.append(list.get(i).entry.getText());
+        }
+        sendTextToVk(sb.toString());
+    }
+
+    private void speakSelected() {
+        List<EntryRow> list = new ArrayList<>(selectionOrder);
+        list.removeIf(r -> r == null || !entryRows.contains(r));
+
+        if (list.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Нет выбранных сообщений для озвучивания.",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append("\n\n");
+            sb.append(list.get(i).entry.getText());
+        }
+        server.speakText(sb.toString());
+    }
+
+    // ============================================================
+    //  Виртуальная клавиатура — общий метод
+    // ============================================================
+
+    private void sendTextToVk(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+
+        VirtualKeyboardService vk = server.getVkService();
+        if (vk == null) {
+            JOptionPane.showMessageDialog(this,
+                    "Сервис виртуальной клавиатуры не инициализирован",
+                    "Ошибка", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        vk.submit(text);
+        if (responseStatusLabel != null) {
+            responseStatusLabel.setText("📤 Отправлено на ВК (" + text.length() + " симв.)");
+            responseStatusLabel.setForeground(new Color(0, 120, 200));
+        }
+    }
+
+    private void sendLastResponseToVk() {
+        if (lastAssistantResponse == null || lastAssistantResponse.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Нет ответа LLM для отправки на ВК.",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        sendTextToVk(lastAssistantResponse);
+    }
+
+    private void showSendCodeToVkPopup() {
+        if (lastAssistantResponse == null || lastAssistantResponse.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Нет ответа LLM для отправки кода на ВК.",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        List<String> blocks = extractCodeBlocks(lastAssistantResponse);
+        if (blocks.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "В ответе нет блоков кода.",
+                    "Информация", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (blocks.size() == 1) {
+            sendTextToVk(blocks.get(0));
+            return;
+        }
+
+        JPopupMenu menu = new JPopupMenu();
+        for (int i = 0; i < blocks.size(); i++) {
+            final String code = blocks.get(i);
+            final int blockNumber = i + 1;
+            int lines = code.isEmpty() ? 0 : code.split("\n", -1).length;
+            JMenuItem item = new JMenuItem("Блок #" + blockNumber
+                    + " (" + lines + " строк)");
+            item.addActionListener(e -> {
+                sendTextToVk(code);
+            });
+            menu.add(item);
+        }
+        menu.show(sendLastCodeToVkBtn, 0, sendLastCodeToVkBtn.getHeight());
     }
 
     // ============================================================
@@ -987,7 +1089,10 @@ public final class LlmPanel extends JPanel {
 
         final boolean autoRead = autoReadCheck != null && autoReadCheck.isSelected();
         if (autoRead) {
-            try { govorilka.startStreaming(); } catch (Exception ignored) {}
+            try {
+                GovorilkaService gs = server.getGovorilkaService();
+                if (gs != null) gs.startStreaming();
+            } catch (Exception ignored) {}
         }
 
         StringBuilder sys = new StringBuilder();
@@ -1027,14 +1132,20 @@ public final class LlmPanel extends JPanel {
                         }
                         chatDirty = true;
                         if (autoRead) {
-                            try { govorilka.feedStream(token); } catch (Exception ignored) {}
+                            try {
+                                GovorilkaService gs = server.getGovorilkaService();
+                                if (gs != null) gs.feedStream(token);
+                            } catch (Exception ignored) {}
                         }
                     }
                     @Override public void onDone(String fullText) {
                         SwingUtilities.invokeLater(() -> {
                             if (reqId != chatRequestId) return;
                             if (autoRead) {
-                                try { govorilka.finishStream(); } catch (Exception ignored) {}
+                                try {
+                                    GovorilkaService gs = server.getGovorilkaService();
+                                    if (gs != null) gs.finishStream();
+                                } catch (Exception ignored) {}
                             }
                             boolean wasAtBottom = isChatAtBottom();
                             String result = fullText == null ? "" : fullText;
@@ -1066,7 +1177,7 @@ public final class LlmPanel extends JPanel {
                         SwingUtilities.invokeLater(() -> {
                             if (reqId != chatRequestId) return;
                             if (autoRead) {
-                                try { govorilka.stop(); } catch (Exception ignored) {}
+                                server.stopSpeaking();
                             }
                             String msg = error == null ? "unknown error" : error.getMessage();
                             if (activeAssistantPanel != null) {
@@ -1085,12 +1196,14 @@ public final class LlmPanel extends JPanel {
     private void stopChatLlm() {
         chatStoppedByUser = true;
         if (chatClient != null) chatClient.cancel();
-        try { govorilka.stop(); } catch (Exception ignored) {}
+        server.stopSpeaking();
     }
 
     private void setChatRunning(boolean running) {
         chatStreaming = running;
         sendBtn.setEnabled(!running);
+        sendSelectedToVkBtn.setEnabled(!running);
+        speakSelectedBtn.setEnabled(!running);
         chatSendBtn.setEnabled(!running);
         chatStopBtn.setEnabled(running);
         chatInputArea.setEnabled(!running);
@@ -1103,6 +1216,8 @@ public final class LlmPanel extends JPanel {
         clearChatBtn.setEnabled(!running);
         copyLastBtn.setEnabled(!running);
         copyLastCodeBtn.setEnabled(!running);
+        sendLastToVkBtn.setEnabled(!running);
+        sendLastCodeToVkBtn.setEnabled(!running);
         if (speakLastBtn != null) speakLastBtn.setEnabled(!running);
         if (govorilkaSettingsBtn != null) govorilkaSettingsBtn.setEnabled(!running);
     }
@@ -1112,7 +1227,7 @@ public final class LlmPanel extends JPanel {
     // ============================================================
 
     private LlmChatMessagePanel addChatBubble(LlmChatMessagePanel.Role role, String text) {
-        LlmChatMessagePanel panel = new LlmChatMessagePanel(role, text);
+        LlmChatMessagePanel panel = new LlmChatMessagePanel(role, text, this::sendTextToVk);
         panel.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         if (chatMessagesPanel.getComponentCount() > 0) {
@@ -1315,16 +1430,6 @@ public final class LlmPanel extends JPanel {
     // ============================================================
 
     private void syncGovorilkaFromServer() {
-        try {
-            govorilka.updateConfig(
-                    server.getEffectiveGovorilkaExePath(),
-                    server.getGovorilkaVoice(),
-                    server.getGovorilkaSpeed(),
-                    server.getGovorilkaPitch(),
-                    server.getGovorilkaVolume());
-        } catch (Throwable t) {
-            System.err.println("Govorilka updateConfig failed: " + t.getMessage());
-        }
         if (autoReadCheck != null) {
             try {
                 autoReadCheck.setSelected(server.isGovorilkaAutoRead());
@@ -1336,7 +1441,7 @@ public final class LlmPanel extends JPanel {
         if (stopSpeechBtn == null) return;
         boolean speaking = false;
         try {
-            speaking = govorilka.isSpeaking();
+            speaking = server.isSpeaking();
         } catch (Throwable ignored) {}
         if (stopSpeechBtn.isEnabled() != speaking) {
             stopSpeechBtn.setEnabled(speaking);
@@ -1352,9 +1457,7 @@ public final class LlmPanel extends JPanel {
             return;
         }
         try {
-            govorilka.startStreaming();
-            govorilka.feedStream(text);
-            govorilka.finishStream();
+            server.speakText(text);
         } catch (Throwable t) {
             JOptionPane.showMessageDialog(this,
                     "Ошибка озвучки: " + t.getMessage(),
@@ -1363,7 +1466,7 @@ public final class LlmPanel extends JPanel {
     }
 
     private void stopSpeech() {
-        try { govorilka.stop(); } catch (Exception ignored) {}
+        server.stopSpeaking();
     }
 
     private void openGovorilkaSettings() {
@@ -1373,13 +1476,6 @@ public final class LlmPanel extends JPanel {
         if (!dlg.isConfirmed()) return;
 
         server.setGovorilkaConfig(
-                dlg.getResultExePath(),
-                dlg.getResultVoice(),
-                dlg.getResultSpeed(),
-                dlg.getResultPitch(),
-                dlg.getResultVolume());
-
-        govorilka.updateConfig(
                 dlg.getResultExePath(),
                 dlg.getResultVoice(),
                 dlg.getResultSpeed(),
@@ -1402,6 +1498,8 @@ public final class LlmPanel extends JPanel {
         final JLabel rephrasingLabel;
         final JTextArea textArea;
         final JButton copyBtn;
+        final JButton sendVkBtn;
+        final JButton speakBtn;
         final JButton rephraseSingleBtn;
         final JButton rephraseGroupBtn;
         final JButton deleteBtn;
@@ -1469,6 +1567,24 @@ public final class LlmPanel extends JPanel {
             copyBtn.setForeground(new Color(80, 80, 80));
             copyBtn.addActionListener(e -> copySelectedInOrder(EntryRow.this));
             actions.add(copyBtn);
+
+            sendVkBtn = new JButton("📤");
+            sendVkBtn.setToolTipText("Отправить это сообщение на виртуальную клавиатуру");
+            sendVkBtn.setFocusPainted(false);
+            sendVkBtn.setContentAreaFilled(false);
+            sendVkBtn.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
+            sendVkBtn.setForeground(new Color(0, 120, 200));
+            sendVkBtn.addActionListener(e -> sendTextToVk(entry.getText()));
+            actions.add(sendVkBtn);
+
+            speakBtn = new JButton("🔊");
+            speakBtn.setToolTipText("Озвучить это сообщение");
+            speakBtn.setFocusPainted(false);
+            speakBtn.setContentAreaFilled(false);
+            speakBtn.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));
+            speakBtn.setForeground(new Color(46, 125, 50));
+            speakBtn.addActionListener(e -> server.speakText(entry.getText()));
+            actions.add(speakBtn);
 
             rephraseSingleBtn = new JButton("🔁");
             rephraseSingleBtn.setToolTipText("Перефразировать только это сообщение");
