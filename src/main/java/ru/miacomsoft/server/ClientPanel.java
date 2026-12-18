@@ -545,16 +545,48 @@ public class ClientPanel extends JPanel {
         sendTextToVk(entry.getText());
     }
 
+    /**
+     * Вся отправка текста на ВК идёт через окно ВК (TranscriptServer.sendTextToVk).
+     * Здесь только обрабатываем результат.
+     */
     private void sendTextToVk(String text) {
-        VirtualKeyboardService vk = server.getVkService();
-        if (vk == null) {
-            JOptionPane.showMessageDialog(this,
-                    "Сервис виртуальной клавиатуры не инициализирован",
-                    "Ошибка", JOptionPane.ERROR_MESSAGE);
-            return;
+        if (text == null || text.trim().isEmpty()) return;
+
+        TranscriptServer.VkSendStatus status =
+                server.sendTextToVk(text, SwingUtilities.getWindowAncestor(this));
+
+        switch (status) {
+            case OK:
+                statusLabel.setText("Активен | 📤 Отправлено на ВК");
+                break;
+
+            case CONFIG_INVALID: {
+                String msg;
+                if ("COM".equalsIgnoreCase(server.getVkTransportType())) {
+                    msg = "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                } else {
+                    msg = "WiFi (IP/порт) не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                }
+                JOptionPane.showMessageDialog(this,
+                        msg, "Настройки ВК", JOptionPane.WARNING_MESSAGE);
+
+                SettingsDialog dlg = new SettingsDialog(
+                        SwingUtilities.getWindowAncestor(this),
+                        server, SettingsDialog.TAB_VK);
+                dlg.setVisible(true);
+                break;
+            }
+
+            case NO_SERVICE:
+                JOptionPane.showMessageDialog(this,
+                        "Сервис виртуальной клавиатуры не инициализирован",
+                        "Ошибка", JOptionPane.ERROR_MESSAGE);
+                break;
+
+            case EMPTY_TEXT:
+            default:
+                break;
         }
-        vk.submit(text);
-        statusLabel.setText("Активен | 📤 Отправлено на ВК");
     }
 
     private void speakText(String text) {

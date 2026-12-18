@@ -6,7 +6,6 @@ import ru.miacomsoft.server.llm.PromptPresetDialog;
 import ru.miacomsoft.server.llm.PromptPresetStore;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.tts.GovorilkaService;
-import ru.miacomsoft.server.vk.VirtualKeyboardService;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -725,24 +724,56 @@ public final class LlmPanel extends JPanel {
     }
 
     // ============================================================
-    //  Виртуальная клавиатура — общий метод
+    //  Виртуальная клавиатура — единая точка отправки
     // ============================================================
 
+    /**
+     * Вся отправка текста на ВК идёт через окно ВК (TranscriptServer.sendTextToVk).
+     * Здесь только обрабатываем результат: при CONFIG_INVALID показываем
+     * предупреждение и открываем вкладку настроек ВК.
+     */
     private void sendTextToVk(String text) {
         if (text == null || text.trim().isEmpty()) return;
 
-        VirtualKeyboardService vk = server.getVkService();
-        if (vk == null) {
-            JOptionPane.showMessageDialog(this,
-                    "Сервис виртуальной клавиатуры не инициализирован",
-                    "Ошибка", JOptionPane.ERROR_MESSAGE);
-            return;
-        }
+        TranscriptServer.VkSendStatus status =
+                server.sendTextToVk(text, SwingUtilities.getWindowAncestor(this));
 
-        vk.submit(text);
-        if (responseStatusLabel != null) {
-            responseStatusLabel.setText("📤 Отправлено на ВК (" + text.length() + " симв.)");
-            responseStatusLabel.setForeground(new Color(0, 120, 200));
+        switch (status) {
+            case OK:
+                if (responseStatusLabel != null) {
+                    responseStatusLabel.setText(
+                            "📤 Отправлено на ВК (" + text.length() + " симв.)");
+                    responseStatusLabel.setForeground(new Color(0, 120, 200));
+                }
+                break;
+
+            case CONFIG_INVALID: {
+                String msg;
+                if ("COM".equalsIgnoreCase(server.getVkTransportType())) {
+                    msg = "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                } else {
+                    msg = "WiFi (IP/порт) не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                }
+                JOptionPane.showMessageDialog(this,
+                        msg, "Настройки ВК", JOptionPane.WARNING_MESSAGE);
+
+                SettingsDialog dlg = new SettingsDialog(
+                        SwingUtilities.getWindowAncestor(this),
+                        server, SettingsDialog.TAB_VK);
+                dlg.setVisible(true);
+                if (dlg.isConfirmed()) onExternalSettingsChanged();
+                break;
+            }
+
+            case NO_SERVICE:
+                JOptionPane.showMessageDialog(this,
+                        "Сервис виртуальной клавиатуры не инициализирован",
+                        "Ошибка", JOptionPane.ERROR_MESSAGE);
+                break;
+
+            case EMPTY_TEXT:
+            default:
+                break;
         }
     }
 

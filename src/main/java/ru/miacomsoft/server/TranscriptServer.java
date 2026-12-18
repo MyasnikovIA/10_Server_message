@@ -8,7 +8,9 @@ import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.tts.GovorilkaService;
 import ru.miacomsoft.server.vk.VirtualKeyboardService;
+import ru.miacomsoft.server.vk.VirtualKeyboardWindow; // NEW
 
+import java.awt.Window; // NEW
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -81,6 +83,7 @@ public class TranscriptServer {
     private volatile boolean vkIdeMode        = false;
     private volatile boolean vkHumanTyping    = false;
     private VirtualKeyboardService vkService;
+    private VirtualKeyboardWindow vkWindow;   // NEW (создаётся лениво)
 
     // ---- Слушатели ----
     public interface FinalEntryListener {
@@ -353,6 +356,86 @@ public class TranscriptServer {
         saveLlmConfig();
     }
 
+    // ----- NEW: окно виртуальной клавиатуры -----
+
+    /** Текущее окно ВК (может быть null, если ещё ни разу не открывали). */
+    public VirtualKeyboardWindow getVkWindow() { return vkWindow; }
+
+    /**
+     * Возвращает окно ВК, создавая его при необходимости.
+     * Параметр owner используется только при создании; если null —
+     * берётся главное окно сервера (ServerGUI), если и его нет — null.
+     */
+    public VirtualKeyboardWindow getOrCreateVkWindow(Window owner) {
+        if (vkWindow == null) {
+            Window w = owner != null ? owner : gui;
+            vkWindow = new VirtualKeyboardWindow(w, this);
+        }
+        return vkWindow;
+    }
+
+    /** Показать (и при необходимости создать) окно ВК. */
+    public void showVkWindow(Window owner) {
+        VirtualKeyboardWindow w = getOrCreateVkWindow(owner);
+        if (!w.isVisible()) w.setVisible(true);
+        w.toFront();
+        w.requestFocus();
+    }
+
+    /**
+     * Результат попытки отправить текст на виртуальную клавиатуру.
+     * Используется вызывающими панелями для показа сообщения/открытия настроек.
+     */
+    public enum VkSendStatus {
+        /** Текст добавлен в окно и отправлен/дополнен в сервис. */
+        OK,
+        /** Пустой текст — ничего не делаем. */
+        EMPTY_TEXT,
+        /** Сервис ВК не инициализирован (не должно случаться). */
+        NO_SERVICE,
+        /** Не заданы параметры транспорта (COM-порт или WiFi IP). */
+        CONFIG_INVALID
+    }
+
+    /**
+     * ЕДИНАЯ точка входа для всей отправки текста на виртуальную клавиатуру.
+     *
+     *   • проверяет текст и корректность настроек транспорта;
+     *   • открывает (или показывает) немодальное окно ВК;
+     *   • добавляет фрагмент в поле ввода окна и в сервис (через
+     *     VirtualKeyboardWindow.appendText), который пересчитывает ETA.
+     *
+     * @param text  фрагмент текста для печати
+     * @param owner окно-владелец для показа диалога ВК (может быть null)
+     */
+    public VkSendStatus sendTextToVk(String text, Window owner) {
+        if (text == null || text.trim().isEmpty()) {
+            return VkSendStatus.EMPTY_TEXT;
+        }
+        if (vkService == null) {
+            return VkSendStatus.NO_SERVICE;
+        }
+
+        // Проверяем параметры транспорта (та же логика, что в VirtualKeyboardSettingsPanel).
+        String transport = vkTransportType;
+        if ("COM".equalsIgnoreCase(transport)) {
+            if (vkComPort == null || vkComPort.isEmpty()) {
+                return VkSendStatus.CONFIG_INVALID;
+            }
+        } else { // WIFI
+            if (vkWifiIp == null || vkWifiIp.trim().isEmpty()) {
+                return VkSendStatus.CONFIG_INVALID;
+            }
+            if (vkWifiPort < 1 || vkWifiPort > 65535) {
+                return VkSendStatus.CONFIG_INVALID;
+            }
+        }
+
+        showVkWindow(owner);
+        vkWindow.appendText(text);
+        return VkSendStatus.OK;
+    }
+
     // ============================================================
     //  Загрузка / сохранение llm_config.json
     // ============================================================
@@ -464,6 +547,10 @@ public class TranscriptServer {
         }
         if (vkService != null) {
             try { vkService.shutdown(); } catch (Exception ignored) {}
+        }
+        if (vkWindow != null) { // NEW
+            try { vkWindow.dispose(); } catch (Exception ignored) {}
+            vkWindow = null;
         }
         if (gui != null) gui.dispose();
     }

@@ -31,6 +31,7 @@ public class ServerGUI extends JFrame {
     private JProgressBar vkProgressBar;
     private JButton vkPauseResumeBtn;
     private JButton vkStopBtn;
+    private JButton vkOpenWindowBtn; // NEW
     private Timer vkUiTimer;
 
     public ServerGUI(TranscriptServer server) {
@@ -164,6 +165,13 @@ public class ServerGUI extends JFrame {
 
         JPanel rightRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
 
+        // NEW: кнопка открытия окна ВК
+        vkOpenWindowBtn = new JButton("🎹 Окно ВК");
+        vkOpenWindowBtn.setToolTipText(
+                "Открыть окно виртуальной клавиатуры (не блокирует основное окно)");
+        vkOpenWindowBtn.addActionListener(e -> openVkWindow());
+        rightRow.add(vkOpenWindowBtn);
+
         vkPauseResumeBtn = new JButton("⏸ Пауза");
         vkPauseResumeBtn.setEnabled(false);
         vkPauseResumeBtn.addActionListener(e -> onVkPauseResume());
@@ -185,6 +193,10 @@ public class ServerGUI extends JFrame {
         panel.add(vkProgressBar, BorderLayout.SOUTH);
 
         return panel;
+    }
+
+    private void openVkWindow() {
+        server.showVkWindow(this);
     }
 
     private void startVkUiTimer() {
@@ -259,7 +271,8 @@ public class ServerGUI extends JFrame {
         openSettings(SettingsDialog.TAB_OLLAMA);
     }
 
-    private void openSettings(String initialTab) {
+    // NEW: public — вызывается из других панелей (например, при ошибке COM)
+    public void openSettings(String initialTab) {
         SettingsDialog dlg = new SettingsDialog(this, server, initialTab);
         dlg.setVisible(true);
         if (dlg.isConfirmed()) {
@@ -787,40 +800,48 @@ public class ServerGUI extends JFrame {
     }
 
     // ============================================================
-    //  ВК — общий метод отправки
+    //  ВК — единая точка отправки
     // ============================================================
 
+    /**
+     * Вся отправка текста на виртуальную клавиатуру идёт через окно ВК
+     * (TranscriptServer.sendTextToVk). Здесь только показываем пользователю
+     * предупреждение/открываем настройки при проблемах конфигурации.
+     */
     private void sendTextToVk(String text) {
         if (text == null || text.trim().isEmpty()) return;
 
-        VirtualKeyboardService vk = server.getVkService();
-        if (vk == null) {
-            JOptionPane.showMessageDialog(this,
-                    "Сервис виртуальной клавиатуры не инициализирован",
-                    "Ошибка", JOptionPane.ERROR_MESSAGE);
-            return;
-        }
+        TranscriptServer.VkSendStatus status = server.sendTextToVk(text, this);
 
-        if (vk.isRunning()) {
-            vk.submit(text);
-            vkStatusLabel.setText("ВК: печать… (+дозапись)");
-            vkStatusLabel.setForeground(new Color(46, 125, 50));
-            return;
-        }
+        switch (status) {
+            case OK:
+                vkStatusLabel.setText("ВК: печать…");
+                vkStatusLabel.setForeground(new Color(46, 125, 50));
+                break;
 
-        if ("COM".equalsIgnoreCase(vk.getTransportType())
-                && (vk.getComPort() == null || vk.getComPort().isEmpty())) {
-            JOptionPane.showMessageDialog(this,
-                    "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».",
-                    "Настройки ВК", JOptionPane.WARNING_MESSAGE);
-            openSettings(SettingsDialog.TAB_VK);
-            return;
-        }
+            case CONFIG_INVALID: {
+                String msg;
+                if ("COM".equalsIgnoreCase(server.getVkTransportType())) {
+                    msg = "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                } else {
+                    msg = "WiFi (IP/порт) не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                }
+                JOptionPane.showMessageDialog(this,
+                        msg, "Настройки ВК", JOptionPane.WARNING_MESSAGE);
+                openSettings(SettingsDialog.TAB_VK);
+                break;
+            }
 
-        vk.submit(text);
-        vkStatusLabel.setText("ВК: печать…");
-        vkStatusLabel.setForeground(new Color(46, 125, 50));
-        updateVkUi();
+            case NO_SERVICE:
+                JOptionPane.showMessageDialog(this,
+                        "Сервис виртуальной клавиатуры не инициализирован",
+                        "Ошибка", JOptionPane.ERROR_MESSAGE);
+                break;
+
+            case EMPTY_TEXT:
+            default:
+                break;
+        }
     }
 
     private static String formatDuration(long ms) {

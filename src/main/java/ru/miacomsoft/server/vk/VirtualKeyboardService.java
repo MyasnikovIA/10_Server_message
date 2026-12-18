@@ -15,9 +15,19 @@ import java.util.Random;
  * Виртуальная клавиатура: неблокирующая отправка текста на ESP8266 → ATmega32U4
  * через COM-порт или WiFi (TCP).
  *
- * Ключевое отличие от предыдущей версии: I/O и Thread.sleep() выполняются
- * ВНЕ synchronized-блока, поэтому EDT (кнопки, ETA-таймер, прокрутка)
- * не замирают во время печати.
+ * I/O и Thread.sleep() выполняются ВНЕ synchronized-блока, поэтому EDT
+ * не замирает во время печати.
+ *
+ * Раскладка:
+ *   • перед началом передачи сервис считает раскладку латинской
+ *     (гарантируется тем, что в конце предыдущей передачи мы вернули
+ *     латиницу, см. finally в workerLoop);
+ *   • при появлении кириллицы сервис отправляет CAPS_LOCK (Alt+Shift
+ *     на стороне ATmega) и переходит в русскую раскладку;
+ *   • при появлении латинских символов / пунктуации, требующей
+ *     латиницы, — возвращает латиницу;
+ *   • после окончания или остановки передачи, если раскладка осталась
+ *     русской, сервис отправляет CAPS_LOCK и возвращает латиницу.
  */
 public final class VirtualKeyboardService {
 
@@ -41,6 +51,9 @@ public final class VirtualKeyboardService {
 
     private volatile Listener listener;
 
+    // ---- Последняя ошибка (для отображения в окне ВК) ----
+    private volatile String lastError = null;
+
     // ---- Состояние (все обращения — под lock) ----
     private final Object lock = new Object();
     private final StringBuilder pending = new StringBuilder();
@@ -62,7 +75,6 @@ public final class VirtualKeyboardService {
     private final Thread worker;
     private Transport transport;
 
-    // Операция внутри одного символа: write(b) или sleep(ms)
     private interface VkAction {
         void run() throws Exception;
     }
@@ -94,10 +106,39 @@ public final class VirtualKeyboardService {
             if (comPort != null)       this.comPort = comPort;
             if (wifiIp != null)        this.wifiIp = wifiIp;
             if (wifiPort > 0)          this.wifiPort = wifiPort;
-            this.speed = Math.max(1, Math.min(1000, speed));
-            this.homeAfterEnter = homeAfterEnter;
-            this.ideMode = ideMode;
-            this.humanTyping = humanTyping;
+
+            int     newSpeed  = Math.max(1, Math.min(1000, speed));
+            boolean newHome   = homeAfterEnter;
+            boolean newIde    = ideMode;
+            boolean newHuman  = humanTyping;
+
+            boolean paramsChanged =
+                    (this.speed != newSpeed)
+                            || (this.homeAfterEnter != newHome)
+                            || (this.ideMode != newIde)
+                            || (this.humanTyping != newHuman);
+
+            this.speed = newSpeed;
+            this.homeAfterEnter = newHome;
+            this.ideMode = newIde;
+            this.humanTyping = newHuman;
+
+            if (!paramsChanged) return;
+            if (!running || !paused) return;
+
+            if (this.humanTyping) {
+                if (humanDelays == null || humanDelays.length < pending.length()) {
+                    humanDelays = generateHumanDelays(pending.length());
+                }
+            } else {
+                humanDelays = null;
+            }
+
+            needsPlanRecalc = true;
+            recalcPlan();
+            needsPlanRecalc = false;
+
+            lock.notifyAll();
         }
     }
 
@@ -110,21 +151,43 @@ public final class VirtualKeyboardService {
     public boolean isIdeMode()         { return ideMode; }
     public boolean isHumanTyping()     { return humanTyping; }
 
+    public String getLastError() { return lastError; }
+
     // ============================================================
-    //  Публичное API печати (всё быстрое, вызывается с EDT)
+    //  Публичное API печати
     // ============================================================
+
+    public static String prepareText(String text) {
+        if (text == null) return "";
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\t') {
+                sb.append("    ");
+            } else if (c == '\n') {
+                sb.append('\n');
+            } else if (c >= 32 && c != 127) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
 
     public void submit(String text) {
         if (text == null) return;
-        String prepared = prepareMessage(text);
+        String prepared = prepareText(text);
         if (prepared.isEmpty()) return;
 
         synchronized (lock) {
+            lastError = null;
+
             if (!running) {
                 pending.setLength(0);
                 pending.append(prepared);
                 currentIndex = 0;
                 planStartIndex = 0;
+                // Считаем, что перед началом передачи раскладка латинская
+                // (гарантируется finally-блоком предыдущей передачи).
                 stateIsEnglish = true;
                 stateStack.clear();
                 statePrevChar = 0;
@@ -170,6 +233,7 @@ public final class VirtualKeyboardService {
             cumulativeMs = null;
             humanDelays = null;
             needsPlanRecalc = false;
+            lastError = null;
             lock.notifyAll();
         }
     }
@@ -187,6 +251,38 @@ public final class VirtualKeyboardService {
     public boolean isPaused()  { synchronized (lock) { return paused; } }
     public int getTotalChars() { synchronized (lock) { return pending.length(); } }
     public int getSentChars()  { synchronized (lock) { return currentIndex; } }
+
+    public String getSentPrefix() {
+        synchronized (lock) {
+            int len = Math.min(currentIndex, pending.length());
+            return pending.substring(0, len);
+        }
+    }
+
+    public String getUnsentSuffix() {
+        synchronized (lock) {
+            int len = Math.min(currentIndex, pending.length());
+            return pending.substring(len);
+        }
+    }
+
+    public void replaceUnsent(String newUnsent) {
+        if (newUnsent == null) return;
+        String prepared = prepareText(newUnsent);
+        synchronized (lock) {
+            if (!running) return;
+            int prefixLen = Math.min(currentIndex, pending.length());
+            String prefix = pending.substring(0, prefixLen);
+            pending.setLength(0);
+            pending.append(prefix).append(prepared);
+            if (humanTyping) {
+                humanDelays = generateHumanDelays(pending.length());
+            }
+            recalcPlan();
+            needsPlanRecalc = false;
+            lock.notifyAll();
+        }
+    }
 
     public long getRemainingMs() {
         synchronized (lock) {
@@ -224,6 +320,7 @@ public final class VirtualKeyboardService {
                     planStartIndex = 0;
                     cumulativeMs = null;
                     needsPlanRecalc = false;
+                    lastError = "Не удалось открыть транспорт: " + e.getMessage();
                 }
                 notifyError("Не удалось открыть транспорт: " + e.getMessage());
                 continue;
@@ -232,8 +329,34 @@ public final class VirtualKeyboardService {
             try {
                 printLoop();
             } catch (Exception e) {
+                synchronized (lock) {
+                    lastError = "Ошибка печати: " + e.getMessage();
+                }
                 notifyError("Ошибка печати: " + e.getMessage());
             } finally {
+                // ============================================================
+                //  Возврат раскладки на латиницу.
+                //  Если печать закончилась (нормально, по stop() или из-за
+                //  ошибки), а раскладка осталась русской — переключаем
+                //  обратно на латиницу ДО закрытия транспорта.
+                //  Это гарантирует, что следующая передача начнётся с
+                //  латинской раскладки (submit() сбрасывает stateIsEnglish=true,
+                //  что теперь согласовано с физическим состоянием).
+                // ============================================================
+                Transport t = transport;
+                boolean needSwitch = false;
+                synchronized (lock) {
+                    if (!stateIsEnglish) {
+                        needSwitch = true;
+                        stateIsEnglish = true;
+                    }
+                }
+                if (needSwitch && t != null) {
+                    try {
+                        t.write((byte) KeyCodes.CAPS_LOCK);
+                    } catch (Exception ignored) {}
+                }
+
                 synchronized (lock) {
                     running = false;
                     paused = false;
@@ -244,7 +367,7 @@ public final class VirtualKeyboardService {
                     humanDelays = null;
                     needsPlanRecalc = false;
                 }
-                try { transport.close(); } catch (Exception ignored) {}
+                try { if (t != null) t.close(); } catch (Exception ignored) {}
                 transport = null;
                 notifyFinished();
             }
@@ -356,7 +479,6 @@ public final class VirtualKeyboardService {
                 currentIndex = idx + 1;
             }
 
-            // === Вне lock: выполняем I/O и sleep ===
             for (VkAction a : actions) {
                 a.run();
             }
@@ -364,7 +486,7 @@ public final class VirtualKeyboardService {
     }
 
     // ============================================================
-    //  План (ETA) — вызывается worker-ом под lock
+    //  План (ETA)
     // ============================================================
 
     private void recalcPlan() {
@@ -482,13 +604,6 @@ public final class VirtualKeyboardService {
     // ============================================================
     //  Вспомогательное
     // ============================================================
-
-    private static String prepareMessage(String message) {
-        if (message == null) return "";
-        return message
-                .replaceAll("[\\p{C}&&[^\n\t]]", "")
-                .replace("\t", "    ");
-    }
 
     private static boolean isQuote(char c) { return c == '"' || c == '\'' || c == '`'; }
     private static boolean isOpeningBracket(char c) { return c == '(' || c == '[' || c == '{'; }
