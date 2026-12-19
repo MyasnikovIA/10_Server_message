@@ -25,13 +25,12 @@ public class ServerGUI extends JFrame {
     private final LlmPanel llmPanel;
     private static final String LLM_TAB_TITLE = "🤖 LLM";
 
-    // ---- Панель ВК ----
     private JLabel vkStatusLabel;
     private JLabel vkEtaLabel;
     private JProgressBar vkProgressBar;
     private JButton vkPauseResumeBtn;
     private JButton vkStopBtn;
-    private JButton vkOpenWindowBtn; // NEW
+    private JButton vkOpenWindowBtn;
     private Timer vkUiTimer;
 
     public ServerGUI(TranscriptServer server) {
@@ -51,8 +50,7 @@ public class ServerGUI extends JFrame {
         JPanel mainPanel = new JPanel(new BorderLayout(10, 10));
         mainPanel.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
-        JPanel topPanel = createTopPanel();
-        mainPanel.add(topPanel, BorderLayout.NORTH);
+        mainPanel.add(createTopPanel(), BorderLayout.NORTH);
 
         tabbedPane = new JTabbedPane();
         tabbedPane.setFont(new Font("Arial", Font.BOLD, 12));
@@ -64,16 +62,11 @@ public class ServerGUI extends JFrame {
         mainPanel.add(bottomContainer, BorderLayout.SOUTH);
 
         add(mainPanel);
-
         setupContextMenu();
 
         Timer timer = new Timer(5000, e -> updateStatus());
         timer.start();
     }
-
-    // ============================================================
-    //  Верхняя панель
-    // ============================================================
 
     private JPanel createTopPanel() {
         JPanel panel = new JPanel(new BorderLayout(10, 5));
@@ -134,13 +127,8 @@ public class ServerGUI extends JFrame {
 
         panel.add(leftPanel, BorderLayout.WEST);
         panel.add(rightPanel, BorderLayout.EAST);
-
         return panel;
     }
-
-    // ============================================================
-    //  Нижняя панель ВК
-    // ============================================================
 
     private JPanel createVkPanel() {
         JPanel panel = new JPanel(new BorderLayout(8, 4));
@@ -160,15 +148,11 @@ public class ServerGUI extends JFrame {
         vkEtaLabel.setFont(new Font("Arial", Font.PLAIN, 11));
         vkEtaLabel.setForeground(new Color(0, 100, 200));
         leftRow.add(vkEtaLabel);
-
         panel.add(leftRow, BorderLayout.WEST);
 
         JPanel rightRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
 
-        // NEW: кнопка открытия окна ВК
         vkOpenWindowBtn = new JButton("🎹 Окно ВК");
-        vkOpenWindowBtn.setToolTipText(
-                "Открыть окно виртуальной клавиатуры (не блокирует основное окно)");
         vkOpenWindowBtn.addActionListener(e -> openVkWindow());
         rightRow.add(vkOpenWindowBtn);
 
@@ -250,11 +234,8 @@ public class ServerGUI extends JFrame {
     private void onVkPauseResume() {
         VirtualKeyboardService vk = server.getVkService();
         if (vk == null) return;
-        if (vk.isPaused()) {
-            vk.resume();
-        } else if (vk.isRunning()) {
-            vk.pause();
-        }
+        if (vk.isPaused()) vk.resume();
+        else if (vk.isRunning()) vk.pause();
         updateVkUi();
     }
 
@@ -265,26 +246,26 @@ public class ServerGUI extends JFrame {
         updateVkUi();
     }
 
-    // ---- Единое окно настроек ----
-
     private void openSettings() {
         openSettings(SettingsDialog.TAB_OLLAMA);
     }
 
-    // NEW: public — вызывается из других панелей (например, при ошибке COM)
     public void openSettings(String initialTab) {
-        SettingsDialog dlg = new SettingsDialog(this, server, initialTab);
-        dlg.setVisible(true);
-        if (dlg.isConfirmed()) {
-            llmPanel.onExternalSettingsChanged();
+        try {
+            SettingsDialog dlg = new SettingsDialog(this, server, initialTab);
+            dlg.setVisible(true);
+            if (dlg.isConfirmed()) {
+                llmPanel.onExternalSettingsChanged();
+            }
+        } catch (Throwable t) {
+            String msg = (t.getMessage() != null) ? t.getMessage() : t.toString();
+            JOptionPane.showMessageDialog(this,
+                    "Не удалось открыть окно настроек:\n" + msg,
+                    "Ошибка", JOptionPane.ERROR_MESSAGE);
         }
     }
 
-    // ---- Уведомления от VirtualKeyboardService ----
-
-    public void onVkStateChanged() {
-        SwingUtilities.invokeLater(this::updateVkUi);
-    }
+    public void onVkStateChanged() { SwingUtilities.invokeLater(this::updateVkUi); }
 
     public void onVkError(String message) {
         SwingUtilities.invokeLater(() ->
@@ -293,20 +274,13 @@ public class ServerGUI extends JFrame {
                         "Ошибка ВК", JOptionPane.ERROR_MESSAGE));
     }
 
-    // ============================================================
-    //  Информационная панель
-    // ============================================================
-
     private JPanel createBottomPanel() {
         JPanel panel = new JPanel(new FlowLayout(FlowLayout.LEFT, 15, 5));
         panel.setBorder(BorderFactory.createTitledBorder(
                 BorderFactory.createLineBorder(Color.LIGHT_GRAY),
                 "Информация",
-                TitledBorder.LEFT,
-                TitledBorder.TOP,
-                new Font("Arial", Font.PLAIN, 10),
-                Color.GRAY
-        ));
+                TitledBorder.LEFT, TitledBorder.TOP,
+                new Font("Arial", Font.PLAIN, 10), Color.GRAY));
 
         JLabel infoLabel = new JLabel("🔵 [PARTIAL] - частичный результат (перезаписывается)  |  🟢 [RECOGNIZED] - финальный результат");
         infoLabel.setFont(new Font("Arial", Font.PLAIN, 11));
@@ -316,13 +290,8 @@ public class ServerGUI extends JFrame {
         selectInfo.setFont(new Font("Arial", Font.PLAIN, 11));
         selectInfo.setForeground(new Color(0, 100, 200));
         panel.add(selectInfo);
-
         return panel;
     }
-
-    // ============================================================
-    //  Контекстное меню
-    // ============================================================
 
     private void setupContextMenu() {
         clientPopupMenu = new JPopupMenu();
@@ -390,18 +359,12 @@ public class ServerGUI extends JFrame {
         });
     }
 
-    // ============================================================
-    //  Обновление панелей
-    // ============================================================
-
     public void updateClientPanel(String clientName) {
         SwingUtilities.invokeLater(() -> {
             int index = tabbedPane.indexOfTab(clientName);
             if (index != -1) {
                 Component component = tabbedPane.getComponentAt(index);
-                if (component instanceof ClientPanel) {
-                    ((ClientPanel) component).refresh();
-                }
+                if (component instanceof ClientPanel) ((ClientPanel) component).refresh();
             }
         });
     }
@@ -409,11 +372,9 @@ public class ServerGUI extends JFrame {
     public void refreshAllPanels() {
         SwingUtilities.invokeLater(() -> {
             tabbedPane.removeAll();
-
             tabbedPane.addTab(LLM_TAB_TITLE, llmPanel);
 
             Map<String, ClientSession> clients = server.getClients();
-
             if (clients.isEmpty()) {
                 JPanel emptyPanel = new JPanel(new BorderLayout());
                 JLabel label = new JLabel("Нет подключенных клиентов", SwingConstants.CENTER);
@@ -428,7 +389,6 @@ public class ServerGUI extends JFrame {
                     tabbedPane.addTab(clientName, panel);
                 }
             }
-
             tabbedPane.revalidate();
             tabbedPane.repaint();
             updateStatus();
@@ -440,12 +400,10 @@ public class ServerGUI extends JFrame {
             SwingUtilities.invokeLater(() -> addFinalTextWithEntry(clientName, finalEntry));
             return;
         }
-
         int index = tabbedPane.indexOfTab(clientName);
         if (index == -1) {
             ClientSession session = server.getClient(clientName);
             if (session == null) return;
-
             ClientPanel panel = new ClientPanel(clientName, session, server);
             tabbedPane.addTab(clientName, panel);
             tabbedPane.revalidate();
@@ -453,9 +411,7 @@ public class ServerGUI extends JFrame {
             panel.addFinalText(finalEntry);
         } else {
             Component component = tabbedPane.getComponentAt(index);
-            if (component instanceof ClientPanel) {
-                ((ClientPanel) component).addFinalText(finalEntry);
-            }
+            if (component instanceof ClientPanel) ((ClientPanel) component).addFinalText(finalEntry);
         }
     }
 
@@ -464,12 +420,10 @@ public class ServerGUI extends JFrame {
             SwingUtilities.invokeLater(() -> updatePartialText(clientName, text));
             return;
         }
-
         int index = tabbedPane.indexOfTab(clientName);
         if (index == -1) {
             ClientSession session = server.getClient(clientName);
             if (session == null) return;
-
             ClientPanel panel = new ClientPanel(clientName, session, server);
             tabbedPane.addTab(clientName, panel);
             tabbedPane.revalidate();
@@ -477,21 +431,14 @@ public class ServerGUI extends JFrame {
             panel.updatePartialText(text);
         } else {
             Component component = tabbedPane.getComponentAt(index);
-            if (component instanceof ClientPanel) {
-                ((ClientPanel) component).updatePartialText(text);
-            }
+            if (component instanceof ClientPanel) ((ClientPanel) component).updatePartialText(text);
         }
     }
-
-    // ============================================================
-    //  Действия
-    // ============================================================
 
     private void clearAllClients() {
         int confirm = JOptionPane.showConfirmDialog(this,
                 "Очистить историю всех клиентов?",
                 "Подтверждение", JOptionPane.YES_NO_OPTION);
-
         if (confirm == JOptionPane.YES_OPTION) {
             server.clearAllClients();
             refreshAllPanels();
@@ -503,7 +450,6 @@ public class ServerGUI extends JFrame {
             int confirm = JOptionPane.showConfirmDialog(this,
                     "Очистить историю клиента \"" + selectedClientName + "\"?",
                     "Подтверждение", JOptionPane.YES_NO_OPTION);
-
             if (confirm == JOptionPane.YES_OPTION) {
                 server.clearClient(selectedClientName);
                 updateClientPanel(selectedClientName);
@@ -535,13 +481,9 @@ public class ServerGUI extends JFrame {
             ClientSession session = server.getClient(selectedClientName);
             if (session != null) {
                 String text = session.getFullText();
-                if (!text.isEmpty()) {
-                    sendTextToVk(text);
-                } else {
-                    JOptionPane.showMessageDialog(this,
-                            "Нет текста для отправки на ВК",
-                            "Информация", JOptionPane.INFORMATION_MESSAGE);
-                }
+                if (!text.isEmpty()) sendTextToVk(text);
+                else JOptionPane.showMessageDialog(this,
+                        "Нет текста для отправки на ВК", "Информация", JOptionPane.INFORMATION_MESSAGE);
             }
         }
     }
@@ -554,8 +496,7 @@ public class ServerGUI extends JFrame {
                 if (!text.isEmpty()) {
                     copyToClipboard(text);
                     long count = session.getEntries().stream()
-                            .filter(e -> !e.isPartial() && e.isSelected())
-                            .count();
+                            .filter(e -> !e.isPartial() && e.isSelected()).count();
                     JOptionPane.showMessageDialog(this,
                             "Скопировано " + count + " выбранных сообщений от \"" + selectedClientName + "\"",
                             "Успех", JOptionPane.INFORMATION_MESSAGE);
@@ -573,13 +514,10 @@ public class ServerGUI extends JFrame {
             ClientSession session = server.getClient(selectedClientName);
             if (session != null) {
                 String text = session.getSelectedTextWithPrefix(selectedClientName);
-                if (!text.isEmpty()) {
-                    sendTextToVk(text);
-                } else {
-                    JOptionPane.showMessageDialog(this,
-                            "Нет выбранных сообщений для отправки на ВК",
-                            "Информация", JOptionPane.INFORMATION_MESSAGE);
-                }
+                if (!text.isEmpty()) sendTextToVk(text);
+                else JOptionPane.showMessageDialog(this,
+                        "Нет выбранных сообщений для отправки на ВК",
+                        "Информация", JOptionPane.INFORMATION_MESSAGE);
             }
         }
     }
@@ -587,30 +525,20 @@ public class ServerGUI extends JFrame {
     private void copyAllClientsText() {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
-
         for (Map.Entry<String, ClientSession> clientEntry : clients.entrySet()) {
             String clientName = clientEntry.getKey();
             String text = clientEntry.getValue().getFullText();
-
             if (!text.isEmpty()) {
-                if (sb.length() > 0) {
-                    sb.append("\n\n");
-                    sb.append("=".repeat(50));
-                    sb.append("\n\n");
-                }
-                sb.append("=== Клиент: ").append(clientName).append(" ===\n\n");
-                sb.append(text);
+                if (sb.length() > 0) sb.append("\n\n").append("=".repeat(50)).append("\n\n");
+                sb.append("=== Клиент: ").append(clientName).append(" ===\n\n").append(text);
             }
         }
-
         if (sb.length() > 0) {
             copyToClipboard(sb.toString());
-            JOptionPane.showMessageDialog(this,
-                    "Текст всех клиентов скопирован",
+            JOptionPane.showMessageDialog(this, "Текст всех клиентов скопирован",
                     "Успех", JOptionPane.INFORMATION_MESSAGE);
         } else {
-            JOptionPane.showMessageDialog(this,
-                    "Нет текста для копирования",
+            JOptionPane.showMessageDialog(this, "Нет текста для копирования",
                     "Информация", JOptionPane.INFORMATION_MESSAGE);
         }
     }
@@ -618,29 +546,17 @@ public class ServerGUI extends JFrame {
     private void sendAllClientsTextToVk() {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
-
         for (Map.Entry<String, ClientSession> clientEntry : clients.entrySet()) {
             String clientName = clientEntry.getKey();
             String text = clientEntry.getValue().getFullText();
-
             if (!text.isEmpty()) {
-                if (sb.length() > 0) {
-                    sb.append("\n\n");
-                    sb.append("=".repeat(50));
-                    sb.append("\n\n");
-                }
-                sb.append("=== Клиент: ").append(clientName).append(" ===\n\n");
-                sb.append(text);
+                if (sb.length() > 0) sb.append("\n\n").append("=".repeat(50)).append("\n\n");
+                sb.append("=== Клиент: ").append(clientName).append(" ===\n\n").append(text);
             }
         }
-
-        if (sb.length() > 0) {
-            sendTextToVk(sb.toString());
-        } else {
-            JOptionPane.showMessageDialog(this,
-                    "Нет текста для отправки на ВК",
-                    "Информация", JOptionPane.INFORMATION_MESSAGE);
-        }
+        if (sb.length() > 0) sendTextToVk(sb.toString());
+        else JOptionPane.showMessageDialog(this, "Нет текста для отправки на ВК",
+                "Информация", JOptionPane.INFORMATION_MESSAGE);
     }
 
     private void selectAllClientEntries(boolean selected) {
@@ -667,32 +583,24 @@ public class ServerGUI extends JFrame {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
         int totalSelected = 0;
-
         for (Map.Entry<String, ClientSession> clientEntry : clients.entrySet()) {
             String clientName = clientEntry.getKey();
             String text = clientEntry.getValue().getSelectedTextWithPrefix(clientName);
-
             if (!text.isEmpty()) {
-                if (sb.length() > 0) {
-                    sb.append("\n\n");
-                }
+                if (sb.length() > 0) sb.append("\n\n");
                 sb.append(text);
-
                 long count = clientEntry.getValue().getEntries().stream()
-                        .filter(e -> !e.isPartial() && e.isSelected())
-                        .count();
+                        .filter(e -> !e.isPartial() && e.isSelected()).count();
                 totalSelected += count;
             }
         }
-
         if (sb.length() > 0) {
             copyToClipboard(sb.toString());
             JOptionPane.showMessageDialog(this,
                     "Скопировано " + totalSelected + " выбранных сообщений со всех клиентов",
                     "Успех", JOptionPane.INFORMATION_MESSAGE);
         } else {
-            JOptionPane.showMessageDialog(this,
-                    "Нет выбранных сообщений для копирования",
+            JOptionPane.showMessageDialog(this, "Нет выбранных сообщений для копирования",
                     "Информация", JOptionPane.INFORMATION_MESSAGE);
         }
     }
@@ -700,64 +608,45 @@ public class ServerGUI extends JFrame {
     private void sendSelectedToVk() {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
-
         for (Map.Entry<String, ClientSession> clientEntry : clients.entrySet()) {
             String clientName = clientEntry.getKey();
             String text = clientEntry.getValue().getSelectedTextWithPrefix(clientName);
-
             if (!text.isEmpty()) {
-                if (sb.length() > 0) {
-                    sb.append("\n\n");
-                }
+                if (sb.length() > 0) sb.append("\n\n");
                 sb.append(text);
             }
         }
-
-        if (sb.length() > 0) {
-            sendTextToVk(sb.toString());
-        } else {
-            JOptionPane.showMessageDialog(this,
-                    "Нет выбранных сообщений для отправки на ВК",
-                    "Информация", JOptionPane.INFORMATION_MESSAGE);
-        }
+        if (sb.length() > 0) sendTextToVk(sb.toString());
+        else JOptionPane.showMessageDialog(this, "Нет выбранных сообщений для отправки на ВК",
+                "Информация", JOptionPane.INFORMATION_MESSAGE);
     }
 
     private void copyAllSelectedFromAllClientsInOrder() {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
         int totalSelected = 0;
-
         for (Map.Entry<String, ClientSession> clientEntry : clients.entrySet()) {
             String clientName = clientEntry.getKey();
             ClientSession session = clientEntry.getValue();
             List<TranscriptEntry> selectedInOrder = session.getSelectedEntriesInOrder();
-
             if (!selectedInOrder.isEmpty()) {
-                if (sb.length() > 0) {
-                    sb.append("\n\n");
-                }
-
+                if (sb.length() > 0) sb.append("\n\n");
                 sb.append("=== Клиент: ").append(clientName).append(" ===\n\n");
-
                 for (int i = 0; i < selectedInOrder.size(); i++) {
                     TranscriptEntry transcriptEntry = selectedInOrder.get(i);
                     sb.append("[").append(clientName).append("]: ").append(transcriptEntry.getText());
-                    if (i < selectedInOrder.size() - 1) {
-                        sb.append("\n\n");
-                    }
+                    if (i < selectedInOrder.size() - 1) sb.append("\n\n");
                 }
                 totalSelected += selectedInOrder.size();
             }
         }
-
         if (sb.length() > 0) {
             copyToClipboard(sb.toString());
             JOptionPane.showMessageDialog(this,
                     "Скопировано " + totalSelected + " выбранных сообщений со всех клиентов (в порядке выбора)",
                     "Успех", JOptionPane.INFORMATION_MESSAGE);
         } else {
-            JOptionPane.showMessageDialog(this,
-                    "Нет выбранных сообщений для копирования",
+            JOptionPane.showMessageDialog(this, "Нет выбранных сообщений для копирования",
                     "Информация", JOptionPane.INFORMATION_MESSAGE);
         }
     }
@@ -766,78 +655,48 @@ public class ServerGUI extends JFrame {
         StringBuilder sb = new StringBuilder();
         Map<String, ClientSession> clients = server.getClients();
         int totalSelected = 0;
-
         for (Map.Entry<String, ClientSession> clientEntry : clients.entrySet()) {
             String clientName = clientEntry.getKey();
             ClientSession session = clientEntry.getValue();
             List<TranscriptEntry> selectedInOrder = session.getSelectedEntriesInOrder();
-
             if (!selectedInOrder.isEmpty()) {
-                if (sb.length() > 0) {
-                    sb.append("\n\n");
-                }
-
+                if (sb.length() > 0) sb.append("\n\n");
                 sb.append("=== Клиент: ").append(clientName).append(" ===\n\n");
-
                 for (int i = 0; i < selectedInOrder.size(); i++) {
                     TranscriptEntry transcriptEntry = selectedInOrder.get(i);
                     sb.append("[").append(clientName).append("]: ").append(transcriptEntry.getText());
-                    if (i < selectedInOrder.size() - 1) {
-                        sb.append("\n\n");
-                    }
+                    if (i < selectedInOrder.size() - 1) sb.append("\n\n");
                 }
                 totalSelected += selectedInOrder.size();
             }
         }
-
-        if (sb.length() > 0) {
-            sendTextToVk(sb.toString());
-        } else {
-            JOptionPane.showMessageDialog(this,
-                    "Нет выбранных сообщений для отправки на ВК",
-                    "Информация", JOptionPane.INFORMATION_MESSAGE);
-        }
+        if (sb.length() > 0) sendTextToVk(sb.toString());
+        else JOptionPane.showMessageDialog(this, "Нет выбранных сообщений для отправки на ВК",
+                "Информация", JOptionPane.INFORMATION_MESSAGE);
     }
 
-    // ============================================================
-    //  ВК — единая точка отправки
-    // ============================================================
-
-    /**
-     * Вся отправка текста на виртуальную клавиатуру идёт через окно ВК
-     * (TranscriptServer.sendTextToVk). Здесь только показываем пользователю
-     * предупреждение/открываем настройки при проблемах конфигурации.
-     */
     private void sendTextToVk(String text) {
         if (text == null || text.trim().isEmpty()) return;
 
         TranscriptServer.VkSendStatus status = server.sendTextToVk(text, this);
-
         switch (status) {
             case OK:
                 vkStatusLabel.setText("ВК: печать…");
                 vkStatusLabel.setForeground(new Color(46, 125, 50));
                 break;
-
             case CONFIG_INVALID: {
-                String msg;
-                if ("COM".equalsIgnoreCase(server.getVkTransportType())) {
-                    msg = "COM порт не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
-                } else {
-                    msg = "WiFi (IP/порт) не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
-                }
-                JOptionPane.showMessageDialog(this,
-                        msg, "Настройки ВК", JOptionPane.WARNING_MESSAGE);
+                String msg = "COM".equalsIgnoreCase(server.getVkTransportType())
+                        ? "COM порт не настроен или недоступен. Откройте «⚙ Настройки» → «Виртуальная клавиатура»."
+                        : "WiFi (IP/порт) не настроен. Откройте «⚙ Настройки» → «Виртуальная клавиатура».";
+                JOptionPane.showMessageDialog(this, msg, "Настройки ВК", JOptionPane.WARNING_MESSAGE);
                 openSettings(SettingsDialog.TAB_VK);
                 break;
             }
-
             case NO_SERVICE:
                 JOptionPane.showMessageDialog(this,
                         "Сервис виртуальной клавиатуры не инициализирован",
                         "Ошибка", JOptionPane.ERROR_MESSAGE);
                 break;
-
             case EMPTY_TEXT:
             default:
                 break;

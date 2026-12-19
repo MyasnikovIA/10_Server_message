@@ -1,36 +1,25 @@
 package ru.miacomsoft.server.vk;
 
-import com.fazecast.jSerialComm.SerialPort;
 import ru.miacomsoft.server.TranscriptServer;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import java.awt.*;
 
-/**
- * Панель настроек виртуальной клавиатуры для SettingsDialog (вкладка «Виртуальная клавиатура»).
- *
- * Логика совпадает с VirtualKeyboardSettingsDialog, но без кнопок OK/Отмена.
- * Применяется через applySettings() при нажатии OK в SettingsDialog.
- */
 public final class VirtualKeyboardSettingsPanel extends JPanel {
 
     private final TranscriptServer server;
 
-    // ---- Транспорт ----
     private final JRadioButton comRadio  = new JRadioButton("COM-порт", true);
     private final JRadioButton wifiRadio = new JRadioButton("WiFi (TCP)");
     private final JPanel paramsPanel = new JPanel(new CardLayout());
 
-    // ---- COM ----
     private final JComboBox<String> portCombo = new JComboBox<>();
     private final JButton refreshPortsBtn = new JButton("Обновить");
 
-    // ---- WiFi ----
     private final JTextField wifiIpField   = new JTextField(18);
     private final JTextField wifiPortField = new JTextField(6);
 
-    // ---- Общее ----
     private final JSpinner speedSpinner = new JSpinner(new SpinnerNumberModel(70, 1, 1000, 1));
     private final JCheckBox homeAfterEnterCheck = new JCheckBox("Home после Enter");
     private final JCheckBox ideModeCheck        = new JCheckBox("IDE-режим (пропуск автозакрытия)");
@@ -43,7 +32,6 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
         setLayout(new BorderLayout());
         setBorder(new EmptyBorder(8, 8, 8, 8));
 
-        // ---- начальные значения ----
         String tr = server.getVkTransportType();
         if ("WIFI".equalsIgnoreCase(tr)) wifiRadio.setSelected(true);
         else comRadio.setSelected(true);
@@ -60,6 +48,8 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
                 }
             }
             if (!found) portCombo.addItem(comPort);
+        } else if (portCombo.getItemCount() > 0) {
+            portCombo.setSelectedIndex(0);
         }
 
         wifiIpField.setText(server.getVkWifiIp());
@@ -72,6 +62,10 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
         initUI();
         initListeners();
         updateTransportPanel();
+
+        if (SerialPorts.isFailed()) {
+            setStatus("⚠ " + SerialPorts.getPorts().error, new Color(180, 0, 0));
+        }
     }
 
     private void initUI() {
@@ -83,7 +77,6 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
 
         int row = 0;
 
-        // ---- Транспорт ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 1;
         c.weightx = 0; c.fill = GridBagConstraints.NONE;
         form.add(new JLabel("Транспорт:"), c);
@@ -100,7 +93,6 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
         form.add(trPanel, c);
         row++;
 
-        // ---- Параметры (CardLayout) ----
         JPanel comPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
         comPanel.add(new JLabel("COM порт:"));
         comPanel.add(portCombo);
@@ -120,7 +112,6 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
         form.add(paramsPanel, c);
         row++;
 
-        // ---- Скорость ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 1;
         c.weightx = 0; c.fill = GridBagConstraints.NONE;
         form.add(new JLabel("Скорость (мс между байтами):"), c);
@@ -130,7 +121,6 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
         form.add(speedSpinner, c);
         row++;
 
-        // ---- Опции ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 3;
         c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         JPanel optPanel = new JPanel(new GridLayout(3, 1, 0, 3));
@@ -140,7 +130,6 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
         form.add(optPanel, c);
         row++;
 
-        // ---- Статус ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 3;
         c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         statusLabel.setFont(statusLabel.getFont().deriveFont(Font.PLAIN, 11f));
@@ -148,16 +137,12 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
         form.add(statusLabel, c);
         row++;
 
-        // ---- Подсказка ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 3;
         c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
-        JLabel hint = new JLabel("<html><i>"
-                + "COM-порт: ESP8266 подключён по USB. WiFi: ESP8266 в той же сети, "
-                + "порт TCP (по умолчанию 8200). "
-                + "IDE-режим: закрывающие скобки/кавычки заменяются на ←, чтобы "
-                + "пропустить автозакрытие. Живой набор: случайные задержки, "
-                + "имитирующие печать человека."
-                + "</i></html>");
+        JLabel hint = new JLabel("<html><i>" +
+                "COM-порт: ESP8266 подключён по USB (закройте Serial Monitor в Arduino IDE, " +
+                "иначе порт занят). WiFi: ESP8266 в той же сети, порт TCP (по умолчанию 8200). " +
+                "IDE-режим: закрывающие скобки/кавычки заменяются на ←. Живой набор: случайные задержки.</i></html>");
         hint.setForeground(new Color(120, 120, 120));
         form.add(hint, c);
 
@@ -171,38 +156,49 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
     }
 
     private void updateTransportPanel() {
-        ((CardLayout) paramsPanel.getLayout()).show(
-                paramsPanel,
-                wifiRadio.isSelected() ? "WIFI" : "COM"
-        );
+        ((CardLayout) paramsPanel.getLayout()).show(paramsPanel,
+                wifiRadio.isSelected() ? "WIFI" : "COM");
     }
 
     private void refreshPorts() {
         Object selected = portCombo.getSelectedItem();
         portCombo.removeAllItems();
-        for (SerialPort p : SerialPort.getCommPorts()) {
-            portCombo.addItem(p.getSystemPortName());
+
+        SerialPorts.Result r = SerialPorts.getPorts();
+        if (!r.isOk()) {
+            setStatus("⚠ " + r.error, new Color(180, 0, 0));
+            if (selected != null) portCombo.setSelectedItem(selected);
+            return;
+        }
+
+        for (String name : r.names) {
+            portCombo.addItem(name);
         }
         if (selected != null) {
             portCombo.setSelectedItem(selected);
+        } else if (portCombo.getItemCount() > 0) {
+            portCombo.setSelectedIndex(0);
         }
     }
 
-    // ============================================================
-    //  Применение
-    // ============================================================
-
-    /**
-     * Валидирует поля и применяет настройки к серверу.
-     * Возвращает true при успехе; при ошибке — показывает сообщение в statusLabel.
-     */
     public boolean applySettings() {
         String transport = wifiRadio.isSelected() ? "WIFI" : "COM";
 
         String comPort = (String) portCombo.getSelectedItem();
-        if ("COM".equals(transport) && (comPort == null || comPort.isEmpty())) {
-            setStatus("✗ Выберите COM порт", new Color(180, 0, 0));
-            return false;
+        if ("COM".equals(transport)) {
+            if (comPort == null || comPort.isEmpty()) {
+                SerialPorts.Result r = SerialPorts.getPorts();
+                if (r.isOk() && !r.names.isEmpty()) {
+                    comPort = r.names.get(0);
+                    portCombo.setSelectedItem(comPort);
+                }
+            }
+            if (comPort == null || comPort.isEmpty()) {
+                SerialPorts.Result r = SerialPorts.getPorts();
+                String extra = r.isOk() ? "" : (" (" + r.error + ")");
+                setStatus("✗ Выберите COM порт" + extra, new Color(180, 0, 0));
+                return false;
+            }
         }
 
         String ip = wifiIpField.getText() == null ? "" : wifiIpField.getText().trim();
@@ -236,7 +232,14 @@ public final class VirtualKeyboardSettingsPanel extends JPanel {
     }
 
     private void setStatus(String text, Color color) {
-        statusLabel.setText(text);
         statusLabel.setForeground(color);
+        if (text == null) text = " ";
+        if (text.length() > 70 || text.contains("\n")) {
+            String esc = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            statusLabel.setText("<html>" + esc + "</html>");
+        } else {
+            statusLabel.setText(text);
+        }
+        statusLabel.setToolTipText(text);
     }
 }

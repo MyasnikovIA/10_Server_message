@@ -8,6 +8,7 @@ import org.json.JSONObject;
 import ru.miacomsoft.server.model.ClientSession;
 import ru.miacomsoft.server.model.TranscriptEntry;
 import ru.miacomsoft.server.tts.GovorilkaService;
+import ru.miacomsoft.server.vk.SerialPorts;
 import ru.miacomsoft.server.vk.VirtualKeyboardService;
 import ru.miacomsoft.server.vk.VirtualKeyboardWindow;
 
@@ -56,21 +57,15 @@ public class TranscriptServer {
     private Map<String, ClientSession> clients;
     private ServerGUI gui;
 
-    // ---- Ollama: чат ----
     private volatile String ollamaUrl = "http://localhost:11434";
     private volatile String ollamaModel = "qwen2.5:3b";
-
-    // ---- Ollama: перефразирование ----
     private volatile String ollamaRephraseUrl = "";
     private volatile String ollamaRephraseModel = "";
     private volatile boolean ollamaRephraseSameUrl = true;
     private volatile boolean ollamaRephraseSameModel = true;
-
-    // ---- Системный промпт и keep-alive ----
     private volatile String ollamaSystemPrompt = NEW_DEFAULT_SYSTEM_PROMPT;
     private volatile boolean ollamaKeepAlive = false;
 
-    // ---- Govorilka (локальный TTS) ----
     private volatile String govorilkaExePath = "";
     private volatile String govorilkaVoice = "irina";
     private volatile int govorilkaSpeed = 90;
@@ -79,7 +74,6 @@ public class TranscriptServer {
     private volatile boolean govorilkaAutoRead = false;
     private GovorilkaService govorilkaService;
 
-    // ---- Виртуальная клавиатура ----
     private volatile String  vkTransportType = "COM";
     private volatile String  vkComPort       = "";
     private volatile String  vkWifiIp        = "192.168.131.196";
@@ -91,7 +85,6 @@ public class TranscriptServer {
     private VirtualKeyboardService vkService;
     private VirtualKeyboardWindow vkWindow;
 
-    // ---- Слушатели ----
     public interface FinalEntryListener {
         void onFinalEntry(String clientName, TranscriptEntry entry);
     }
@@ -99,6 +92,9 @@ public class TranscriptServer {
     private final List<FinalEntryListener> finalEntryListeners = new CopyOnWriteArrayList<>();
 
     public TranscriptServer() {
+        // ВАЖНО: настроить jSerialComm (os.arch, tmpdir) до первого обращения к SerialPort
+        SerialPorts.configure();
+
         cleanImagesDirectoryOnStartup();
 
         this.clients = new ConcurrentHashMap<>();
@@ -129,18 +125,14 @@ public class TranscriptServer {
     }
 
     private void cleanImagesDirectoryOnStartup() {
-        if (!Files.exists(IMAGES_DIR) || !Files.isDirectory(IMAGES_DIR)) {
-            return;
-        }
+        if (!Files.exists(IMAGES_DIR) || !Files.isDirectory(IMAGES_DIR)) return;
         int deleted = 0;
         try (Stream<Path> stream = Files.list(IMAGES_DIR)) {
             List<Path> files = new ArrayList<>();
             stream.filter(Files::isRegularFile).forEach(files::add);
             for (Path p : files) {
                 try {
-                    if (Files.deleteIfExists(p)) {
-                        deleted++;
-                    }
+                    if (Files.deleteIfExists(p)) deleted++;
                 } catch (Exception e) {
                     System.err.println("Не удалось удалить старый файл изображения "
                             + p + ": " + e.getMessage());
@@ -168,16 +160,10 @@ public class TranscriptServer {
         }
     }
 
-    // ============================================================
-    //  Ollama config
-    // ============================================================
-
     public String getOllamaUrl() { return ollamaUrl; }
     public String getOllamaModel() { return ollamaModel; }
-
     public String getRawOllamaRephraseUrl() { return ollamaRephraseUrl; }
     public String getRawOllamaRephraseModel() { return ollamaRephraseModel; }
-
     public boolean isOllamaRephraseSameUrl() { return ollamaRephraseSameUrl; }
     public boolean isOllamaRephraseSameModel() { return ollamaRephraseSameModel; }
 
@@ -227,17 +213,12 @@ public class TranscriptServer {
         saveLlmConfig();
     }
 
-    // ============================================================
-    //  Govorilka config
-    // ============================================================
-
     public String getGovorilkaExePath() { return govorilkaExePath; }
     public String getGovorilkaVoice() { return govorilkaVoice; }
     public int getGovorilkaSpeed() { return govorilkaSpeed; }
     public int getGovorilkaPitch() { return govorilkaPitch; }
     public int getGovorilkaVolume() { return govorilkaVolume; }
     public boolean isGovorilkaAutoRead() { return govorilkaAutoRead; }
-
     public GovorilkaService getGovorilkaService() { return govorilkaService; }
 
     public void setGovorilkaAutoRead(boolean autoRead) {
@@ -254,11 +235,8 @@ public class TranscriptServer {
         this.govorilkaVolume = clamp(volume, 0, 100);
         if (govorilkaService != null) {
             govorilkaService.updateConfig(
-                    getEffectiveGovorilkaExePath(),
-                    govorilkaVoice,
-                    govorilkaSpeed,
-                    govorilkaPitch,
-                    govorilkaVolume);
+                    getEffectiveGovorilkaExePath(), govorilkaVoice,
+                    govorilkaSpeed, govorilkaPitch, govorilkaVolume);
         }
         saveLlmConfig();
     }
@@ -268,11 +246,8 @@ public class TranscriptServer {
             this.govorilkaVoice = voice.trim();
             if (govorilkaService != null) {
                 govorilkaService.updateConfig(
-                        getEffectiveGovorilkaExePath(),
-                        govorilkaVoice,
-                        govorilkaSpeed,
-                        govorilkaPitch,
-                        govorilkaVolume);
+                        getEffectiveGovorilkaExePath(), govorilkaVoice,
+                        govorilkaSpeed, govorilkaPitch, govorilkaVolume);
             }
             saveLlmConfig();
         }
@@ -282,21 +257,16 @@ public class TranscriptServer {
         if (govorilkaExePath != null && !govorilkaExePath.isBlank()) {
             return govorilkaExePath.trim();
         }
-
         Path appDir = getAppDirectory();
         Path c1 = appDir.resolve("Govorilka_cp").resolve("Govorilka_cp.exe");
         if (Files.exists(c1)) return c1.toAbsolutePath().toString();
-
         Path c2 = appDir.resolve("Govorilka_cp.exe");
         if (Files.exists(c2)) return c2.toAbsolutePath().toString();
-
         Path userDir = Paths.get(System.getProperty("user.dir", "."));
         Path c3 = userDir.resolve("Govorilka_cp").resolve("Govorilka_cp.exe");
         if (Files.exists(c3)) return c3.toAbsolutePath().toString();
-
         Path c4 = userDir.resolve("Govorilka_cp.exe");
         if (Files.exists(c4)) return c4.toAbsolutePath().toString();
-
         return c3.toAbsolutePath().toString();
     }
 
@@ -317,10 +287,6 @@ public class TranscriptServer {
     private static int clamp(int v, int min, int max) {
         return Math.max(min, Math.min(max, v));
     }
-
-    // ============================================================
-    //  Озвучка (обёртки)
-    // ============================================================
 
     public void speakText(String text) {
         if (text == null || text.isBlank()) return;
@@ -343,10 +309,6 @@ public class TranscriptServer {
         return govorilkaService != null && govorilkaService.isSpeaking();
     }
 
-    // ============================================================
-    //  Виртуальная клавиатура
-    // ============================================================
-
     public String getVkTransportType()  { return vkTransportType; }
     public String getVkComPort()        { return vkComPort; }
     public String getVkWifiIp()         { return vkWifiIp; }
@@ -355,7 +317,6 @@ public class TranscriptServer {
     public boolean isVkHomeAfterEnter() { return vkHomeAfterEnter; }
     public boolean isVkIdeMode()        { return vkIdeMode; }
     public boolean isVkHumanTyping()    { return vkHumanTyping; }
-
     public VirtualKeyboardService getVkService() { return vkService; }
 
     public void setVkConfig(String transportType,
@@ -419,7 +380,10 @@ public class TranscriptServer {
         String transport = vkTransportType;
         if ("COM".equalsIgnoreCase(transport)) {
             if (vkComPort == null || vkComPort.isEmpty()) {
-                return VkSendStatus.CONFIG_INVALID;
+                SerialPorts.Result r = SerialPorts.getPorts();
+                if (!r.isOk() || r.names.isEmpty()) {
+                    return VkSendStatus.CONFIG_INVALID;
+                }
             }
         } else {
             if (vkWifiIp == null || vkWifiIp.trim().isEmpty()) {
@@ -434,10 +398,6 @@ public class TranscriptServer {
         vkWindow.appendText(text);
         return VkSendStatus.OK;
     }
-
-    // ============================================================
-    //  Загрузка / сохранение llm_config.json
-    // ============================================================
 
     private void loadLlmConfig() {
         if (!Files.exists(LLM_CONFIG_PATH)) return;
@@ -521,19 +481,13 @@ public class TranscriptServer {
         }
     }
 
-    // ============================================================
-    //  Жизненный цикл
-    // ============================================================
-
     public void start() throws IOException {
         server = HttpServer.create(new InetSocketAddress(PORT), 0);
         server.createContext("/", new TranscriptHandler());
         server.setExecutor(null);
         server.start();
-
         System.out.println("Сервер запущен на порту " + PORT);
         System.out.println("Ожидание подключений...");
-
         gui = new ServerGUI(this);
         gui.setVisible(true);
     }
@@ -565,9 +519,7 @@ public class TranscriptServer {
     }
 
     public void clearAllClients() {
-        for (ClientSession session : clients.values()) {
-            session.clearEntries();
-        }
+        for (ClientSession session : clients.values()) session.clearEntries();
         if (gui != null) gui.refreshAllPanels();
     }
 
@@ -580,32 +532,18 @@ public class TranscriptServer {
         if (clientName == null || entry == null) return;
         ClientSession session = clients.get(clientName);
         if (session == null) return;
-
         session.removeEntry(entry);
-        if (gui != null) {
-            gui.updateClientPanel(clientName);
-        }
+        if (gui != null) gui.updateClientPanel(clientName);
     }
 
-    /**
-     * Удаляет одно прикреплённое изображение из записи:
-     *  • убирает ссылку из текста записи (TranscriptEntry.removeAttachedImage);
-     *  • удаляет файл с диска;
-     *  • обновляет GUI.
-     */
     public void removeAttachedImage(String clientName,
                                     TranscriptEntry entry,
                                     TranscriptEntry.AttachedImage img) {
         if (entry == null || img == null) return;
-
         boolean removed = entry.removeAttachedImage(img);
         if (!removed) return;
-
         notifyEntryChanged(clientName);
-        if (gui != null && clientName != null) {
-            gui.updateClientPanel(clientName);
-        }
-        // Уведомляем слушателей (LlmPanel), что запись изменилась
+        if (gui != null && clientName != null) gui.updateClientPanel(clientName);
         notifyFinalEntry(clientName, entry);
     }
 
@@ -614,9 +552,7 @@ public class TranscriptServer {
         for (Map.Entry<String, ClientSession> e : clients.entrySet()) {
             String clientName = e.getKey();
             for (TranscriptEntry entry : e.getValue().getEntries()) {
-                if (!entry.isPartial()) {
-                    result.add(new ChronologicalEntry(clientName, entry));
-                }
+                if (!entry.isPartial()) result.add(new ChronologicalEntry(clientName, entry));
             }
         }
         result.sort(Comparator.comparingLong(ce -> ce.entry.getCreatedAtMillis()));
@@ -626,16 +562,11 @@ public class TranscriptServer {
     public static final class ChronologicalEntry {
         public final String clientName;
         public final TranscriptEntry entry;
-
         public ChronologicalEntry(String clientName, TranscriptEntry entry) {
             this.clientName = clientName;
             this.entry = entry;
         }
     }
-
-    // ============================================================
-    //  HTTP Handler
-    // ============================================================
 
     private class TranscriptHandler implements HttpHandler {
         @Override
@@ -650,9 +581,7 @@ public class TranscriptServer {
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(exchange.getRequestBody(), StandardCharsets.UTF_8))) {
                 String line;
-                while ((line = reader.readLine()) != null) {
-                    requestBody.append(line);
-                }
+                while ((line = reader.readLine()) != null) requestBody.append(line);
             }
 
             String message = requestBody.toString();
@@ -668,7 +597,6 @@ public class TranscriptServer {
 
         private String processMessage(String message) {
             String timestamp = LocalDateTime.now().format(TIME_FORMATTER);
-
             boolean isPartial    = message.startsWith("[PARTIAL]");
             boolean isRecognized = message.startsWith("[RECOGNIZED]");
             boolean isImage      = message.startsWith("[IMAGE]");
@@ -687,30 +615,18 @@ public class TranscriptServer {
             ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
             session.updateActivity();
 
-            if (isRich) {
-                return handleRich(clientName, text, timestamp);
-            }
-
-            if (isImage) {
-                return handleImage(clientName, text, timestamp);
-            }
+            if (isRich) return handleRich(clientName, text, timestamp);
+            if (isImage) return handleImage(clientName, text, timestamp);
 
             if (isRecognized) {
                 TranscriptEntry finalEntry = new TranscriptEntry(text, timestamp, false);
-
-                if (gui != null) {
-                    gui.addFinalTextWithEntry(clientName, finalEntry);
-                }
+                if (gui != null) gui.addFinalTextWithEntry(clientName, finalEntry);
                 notifyFinalEntry(clientName, finalEntry);
                 return "OK: Recognized";
-
             } else if (isPartial) {
-                if (gui != null) {
-                    gui.updatePartialText(clientName, text);
-                }
+                if (gui != null) gui.updatePartialText(clientName, text);
                 return "OK: Partial";
             }
-
             return "ERROR: Unknown";
         }
 
@@ -730,21 +646,13 @@ public class TranscriptServer {
         }
     }
 
-    // ============================================================
-    //  Обработка одиночного изображения
-    // ============================================================
-
     private String handleImage(String clientName, String base64, String timestamp) {
         try {
             String clean = stripDataUrlPrefix(base64);
-
             byte[] bytes = Base64.getDecoder().decode(clean);
-            if (bytes.length == 0) {
-                return "ERROR: Empty image";
-            }
+            if (bytes.length == 0) return "ERROR: Empty image";
 
             Files.createDirectories(IMAGES_DIR);
-
             String safeClient = clientName.replaceAll("[^A-Za-z0-9._-]", "_");
             String safeTs = timestamp.replace(':', '-');
             String fileName = safeTs + "_" + safeClient + "_" + UUID.randomUUID() + ".png";
@@ -762,21 +670,14 @@ public class TranscriptServer {
             ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
             session.updateActivity();
 
-            if (gui != null) {
-                gui.addFinalTextWithEntry(clientName, entry);
-            }
+            if (gui != null) gui.addFinalTextWithEntry(clientName, entry);
             notifyFinalEntry(clientName, entry);
-
             return "OK: Image (" + w + "x" + h + ")";
         } catch (Exception e) {
             System.err.println("Ошибка обработки изображения: " + e.getMessage());
             return "ERROR: " + e.getMessage();
         }
     }
-
-    // ============================================================
-    //  Обработка rich-сообщения
-    // ============================================================
 
     private String handleRich(String clientName, String jsonText, String timestamp) {
         try {
@@ -789,7 +690,6 @@ public class TranscriptServer {
 
             if (imagesArr != null && imagesArr.length() > 0) {
                 Files.createDirectories(IMAGES_DIR);
-
                 String safeClient = clientName.replaceAll("[^A-Za-z0-9._-]", "_");
                 String safeTs = timestamp.replace(':', '-');
 
@@ -802,17 +702,11 @@ public class TranscriptServer {
                     String base64 = stripDataUrlPrefix(imgObj.optString("base64", ""));
                     int declaredW = imgObj.optInt("width", 0);
                     int declaredH = imgObj.optInt("height", 0);
-
                     if (base64.isEmpty()) continue;
 
                     byte[] bytes;
-                    try {
-                        bytes = Base64.getDecoder().decode(base64);
-                    } catch (Exception decEx) {
-                        System.err.println("handleRich: ошибка base64 для " + imgId + ": "
-                                + decEx.getMessage());
-                        continue;
-                    }
+                    try { bytes = Base64.getDecoder().decode(base64); }
+                    catch (Exception decEx) { continue; }
                     if (bytes.length == 0) continue;
 
                     String safeImgId = imgId.replaceAll("[^A-Za-z0-9._-]", "_");
@@ -822,14 +716,10 @@ public class TranscriptServer {
                     Files.write(file, bytes,
                             StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
 
-                    int w = declaredW;
-                    int h = declaredH;
+                    int w = declaredW, h = declaredH;
                     if (w <= 0 || h <= 0) {
                         int[] dims = readPngDimensions(bytes);
-                        if (dims != null) {
-                            w = dims[0];
-                            h = dims[1];
-                        }
+                        if (dims != null) { w = dims[0]; h = dims[1]; }
                     }
 
                     if (imgId != null && !imgId.isEmpty()) {
@@ -839,22 +729,17 @@ public class TranscriptServer {
                     }
 
                     attached.add(new TranscriptEntry.AttachedImage(
-                            imgId, alt, base64,
-                            file.toAbsolutePath().toString(), w, h));
+                            imgId, alt, base64, file.toAbsolutePath().toString(), w, h));
                     savedCount++;
                 }
             }
 
             TranscriptEntry entry = new TranscriptEntry(text, timestamp, attached);
-
             ClientSession session = clients.computeIfAbsent(clientName, ClientSession::new);
             session.updateActivity();
 
-            if (gui != null) {
-                gui.addFinalTextWithEntry(clientName, entry);
-            }
+            if (gui != null) gui.addFinalTextWithEntry(clientName, entry);
             notifyFinalEntry(clientName, entry);
-
             return "OK: Rich (" + (text != null ? text.length() : 0)
                     + " chars, " + savedCount + " images)";
         } catch (Exception e) {
@@ -868,25 +753,17 @@ public class TranscriptServer {
         if (base64 == null) return "";
         String clean = base64.trim();
         int comma = clean.indexOf(',');
-        if (clean.startsWith("data:") && comma > 0) {
-            clean = clean.substring(comma + 1);
-        }
+        if (clean.startsWith("data:") && comma > 0) clean = clean.substring(comma + 1);
         return clean;
     }
 
     private static int[] readPngDimensions(byte[] bytes) {
         if (bytes == null || bytes.length < 24) return null;
-        if ((bytes[0] & 0xFF) != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G') {
-            return null;
-        }
-        int width = ((bytes[16] & 0xFF) << 24)
-                | ((bytes[17] & 0xFF) << 16)
-                | ((bytes[18] & 0xFF) << 8)
-                | (bytes[19] & 0xFF);
-        int height = ((bytes[20] & 0xFF) << 24)
-                | ((bytes[21] & 0xFF) << 16)
-                | ((bytes[22] & 0xFF) << 8)
-                | (bytes[23] & 0xFF);
+        if ((bytes[0] & 0xFF) != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G') return null;
+        int width = ((bytes[16] & 0xFF) << 24) | ((bytes[17] & 0xFF) << 16)
+                | ((bytes[18] & 0xFF) << 8) | (bytes[19] & 0xFF);
+        int height = ((bytes[20] & 0xFF) << 24) | ((bytes[21] & 0xFF) << 16)
+                | ((bytes[22] & 0xFF) << 8) | (bytes[23] & 0xFF);
         return new int[] { width, height };
     }
 

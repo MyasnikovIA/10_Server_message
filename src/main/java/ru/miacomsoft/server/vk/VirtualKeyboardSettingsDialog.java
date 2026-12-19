@@ -1,49 +1,30 @@
 package ru.miacomsoft.server.vk;
 
-import com.fazecast.jSerialComm.SerialPort;
 import ru.miacomsoft.server.TranscriptServer;
 
 import javax.swing.*;
 import java.awt.*;
 
-/**
- * Модальное окно настроек виртуальной клавиатуры (ESP8266 → ATmega32U4).
- *
- * Поля:
- *   • Транспорт: COM-порт / WiFi (TCP);
- *   • COM-порт (список + обновить);
- *   • WiFi IP + порт;
- *   • Скорость (мс задержки между байтами);
- *   • Home после Enter;
- *   • IDE-режим;
- *   • Живой набор.
- *
- * Результат читается через геттеры после закрытия, если isConfirmed().
- */
 public final class VirtualKeyboardSettingsDialog extends JDialog {
 
-    // ---- Транспорт ----
     private final JRadioButton comRadio  = new JRadioButton("COM-порт", true);
     private final JRadioButton wifiRadio = new JRadioButton("WiFi (TCP)");
     private final JPanel paramsPanel = new JPanel(new CardLayout());
 
-    // ---- COM ----
     private final JComboBox<String> portCombo = new JComboBox<>();
     private final JButton refreshPortsBtn = new JButton("Обновить");
 
-    // ---- WiFi ----
     private final JTextField wifiIpField   = new JTextField(18);
     private final JTextField wifiPortField = new JTextField(6);
 
-    // ---- Общее ----
     private final JSpinner speedSpinner = new JSpinner(new SpinnerNumberModel(70, 1, 1000, 1));
     private final JCheckBox homeAfterEnterCheck = new JCheckBox("Home после Enter");
     private final JCheckBox ideModeCheck        = new JCheckBox("IDE-режим (пропуск автозакрытия)");
     private final JCheckBox humanTypingCheck    = new JCheckBox("Живой набор (задержки человека)");
 
+    private final JLabel statusLabel = new JLabel(" ");
     private final JLabel hintLabel = new JLabel(" ");
 
-    // ---- Результат ----
     private boolean confirmed = false;
     private String  resultTransport;
     private String  resultComPort;
@@ -56,10 +37,9 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
 
     public VirtualKeyboardSettingsDialog(Window owner, TranscriptServer server) {
         super(owner, "Настройки виртуальной клавиатуры", ModalityType.APPLICATION_MODAL);
-        setSize(620, 480);
+        setSize(620, 500);
         setLocationRelativeTo(owner);
 
-        // ---- начальные значения ----
         String tr = server.getVkTransportType();
         if ("WIFI".equalsIgnoreCase(tr)) wifiRadio.setSelected(true);
         else comRadio.setSelected(true);
@@ -69,13 +49,15 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         if (comPort != null && !comPort.isEmpty()) {
             boolean found = false;
             for (int i = 0; i < portCombo.getItemCount(); i++) {
-                if (comPort.equals(portCombo.getItemAt(i))) {
+                if (comPort.equalsIgnoreCase(portCombo.getItemAt(i))) {
                     portCombo.setSelectedIndex(i);
                     found = true;
                     break;
                 }
             }
             if (!found) portCombo.addItem(comPort);
+        } else if (portCombo.getItemCount() > 0) {
+            portCombo.setSelectedIndex(0);
         }
 
         wifiIpField.setText(server.getVkWifiIp());
@@ -88,11 +70,12 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         initUI();
         initListeners();
         updateTransportPanel();
-    }
 
-    // ============================================================
-    //  UI
-    // ============================================================
+        if (portCombo.getItemCount() == 0) {
+            setStatus("⚠ COM порты не обнаружены. Проверьте USB-кабель/драйвер или используйте WiFi (TCP).",
+                    new Color(180, 0, 0));
+        }
+    }
 
     private void initUI() {
         JPanel form = new JPanel(new GridBagLayout());
@@ -103,7 +86,6 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
 
         int row = 0;
 
-        // ---- Транспорт ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 1;
         c.weightx = 0; c.fill = GridBagConstraints.NONE;
         form.add(new JLabel("Транспорт:"), c);
@@ -120,7 +102,6 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         form.add(trPanel, c);
         row++;
 
-        // ---- Панель параметров (CardLayout) ----
         JPanel comPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
         comPanel.add(new JLabel("COM порт:"));
         comPanel.add(portCombo);
@@ -140,7 +121,6 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         form.add(paramsPanel, c);
         row++;
 
-        // ---- Скорость ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 1;
         c.weightx = 0; c.fill = GridBagConstraints.NONE;
         form.add(new JLabel("Скорость (мс между байтами):"), c);
@@ -150,7 +130,6 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         form.add(speedSpinner, c);
         row++;
 
-        // ---- Опции ----
         c.gridx = 0; c.gridy = row; c.gridwidth = 3;
         c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         JPanel optPanel = new JPanel(new GridLayout(3, 1, 0, 3));
@@ -160,23 +139,25 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         form.add(optPanel, c);
         row++;
 
-        // ---- Подсказка ----
+        c.gridx = 0; c.gridy = row; c.gridwidth = 3;
+        c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
+        statusLabel.setFont(statusLabel.getFont().deriveFont(Font.PLAIN, 11f));
+        statusLabel.setForeground(Color.GRAY);
+        form.add(statusLabel, c);
+        row++;
+
         c.gridx = 0; c.gridy = row; c.gridwidth = 3;
         c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
         hintLabel.setFont(hintLabel.getFont().deriveFont(Font.PLAIN, 11f));
         hintLabel.setForeground(new Color(120, 120, 120));
-        hintLabel.setText("<html><i>"
-                + "COM-порт: ESP8266 подключён по USB. WiFi: ESP8266 в той же сети, "
-                + "порт TCP (по умолчанию 8200). "
-                + "IDE-режим: закрывающие скобки/кавычки заменяются на ←, чтобы "
-                + "пропустить автозакрытие. Живой набор: случайные задержки, "
-                + "имитирующие печать человека."
-                + "</i></html>");
+        hintLabel.setText("<html><i>" +
+                "COM-порт: ESP8266 подключён по USB (закройте Serial Monitor в Arduino IDE, " +
+                "иначе порт занят). WiFi: ESP8266 в той же сети, порт TCP (по умолчанию 8200). " +
+                "IDE-режим: закрывающие скобки/кавычки заменяются на ←. Живой набор: случайные задержки.</i></html>");
         form.add(hintLabel, c);
 
         add(form, BorderLayout.CENTER);
 
-        // ---- Кнопки ----
         JPanel btnPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 8));
         JButton okBtn = new JButton("OK");
         JButton cancelBtn = new JButton("Отмена");
@@ -196,36 +177,56 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
     }
 
     private void updateTransportPanel() {
-        ((CardLayout) paramsPanel.getLayout()).show(
-                paramsPanel,
-                wifiRadio.isSelected() ? "WIFI" : "COM"
-        );
+        ((CardLayout) paramsPanel.getLayout()).show(paramsPanel,
+                wifiRadio.isSelected() ? "WIFI" : "COM");
     }
 
     private void refreshPorts() {
         Object selected = portCombo.getSelectedItem();
         portCombo.removeAllItems();
-        for (SerialPort p : SerialPort.getCommPorts()) {
-            portCombo.addItem(p.getSystemPortName());
+
+        SerialPorts.Result r = SerialPorts.getPorts();
+        if (!r.isOk()) {
+            setStatus("⚠ " + r.error, new Color(180, 0, 0));
+            if (selected != null) portCombo.setSelectedItem(selected);
+            return;
+        }
+
+        for (String name : r.names) {
+            portCombo.addItem(name);
         }
         if (selected != null) {
             portCombo.setSelectedItem(selected);
+        } else if (portCombo.getItemCount() > 0) {
+            portCombo.setSelectedIndex(0);
+        }
+
+        if (r.names.isEmpty()) {
+            setStatus("⚠ COM порты не найдены (закройте Arduino Serial Monitor или проверьте USB)",
+                    new Color(180, 0, 0));
+        } else {
+            setStatus("Найдено COM-портов: " + r.names.size(), new Color(46, 125, 50));
         }
     }
-
-    // ============================================================
-    //  OK
-    // ============================================================
 
     private void onOk() {
         String transport = wifiRadio.isSelected() ? "WIFI" : "COM";
 
         String comPort = (String) portCombo.getSelectedItem();
-        if ("COM".equals(transport) && (comPort == null || comPort.isEmpty())) {
-            JOptionPane.showMessageDialog(this,
-                    "Выберите COM порт", "Внимание",
-                    JOptionPane.WARNING_MESSAGE);
-            return;
+        if ("COM".equals(transport)) {
+            if (comPort == null || comPort.isEmpty()) {
+                SerialPorts.Result r = SerialPorts.getPorts();
+                if (r.isOk() && !r.names.isEmpty()) {
+                    comPort = r.names.get(0);
+                    portCombo.setSelectedItem(comPort);
+                }
+            }
+            if (comPort == null || comPort.isEmpty()) {
+                JOptionPane.showMessageDialog(this,
+                        "Выберите COM порт (список пуст — проверьте подключение/Arduino Serial Monitor)",
+                        "Внимание", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
         }
 
         String ip = wifiIpField.getText() == null ? "" : wifiIpField.getText().trim();
@@ -233,8 +234,7 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         if ("WIFI".equals(transport)) {
             if (ip.isEmpty()) {
                 JOptionPane.showMessageDialog(this,
-                        "Укажите IP адрес WiFi-сервера", "Внимание",
-                        JOptionPane.WARNING_MESSAGE);
+                        "Укажите IP адрес WiFi-сервера", "Внимание", JOptionPane.WARNING_MESSAGE);
                 return;
             }
             try {
@@ -242,8 +242,7 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
                 if (port < 1 || port > 65535) throw new NumberFormatException();
             } catch (Exception ex) {
                 JOptionPane.showMessageDialog(this,
-                        "Порт должен быть числом 1..65535", "Внимание",
-                        JOptionPane.WARNING_MESSAGE);
+                        "Порт должен быть числом 1..65535", "Внимание", JOptionPane.WARNING_MESSAGE);
                 return;
             }
         }
@@ -261,9 +260,17 @@ public final class VirtualKeyboardSettingsDialog extends JDialog {
         dispose();
     }
 
-    // ============================================================
-    //  Результат
-    // ============================================================
+    private void setStatus(String text, Color color) {
+        statusLabel.setForeground(color);
+        if (text == null) text = " ";
+        if (text.length() > 70 || text.contains("\n")) {
+            String esc = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            statusLabel.setText("<html>" + esc + "</html>");
+        } else {
+            statusLabel.setText(text);
+        }
+        statusLabel.setToolTipText(text);
+    }
 
     public boolean isConfirmed()             { return confirmed; }
     public String  getResultTransport()      { return resultTransport; }
