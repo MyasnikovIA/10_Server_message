@@ -748,7 +748,6 @@ public final class LlmPanel extends JPanel {
             return;
         }
 
-        // ТОЛЬКО ТЕКСТ — без файлов, чтобы при вставке в другую LLM вставился текст со ссылками
         ClipboardUtils.copyText(finalText);
 
         responseStatusLabel.setText(
@@ -1679,6 +1678,7 @@ public final class LlmPanel extends JPanel {
         final JButton rephraseSingleBtn;
         final JButton rephraseGroupBtn;
         final JButton deleteBtn;
+        JPanel thumbsPanel;
         private boolean rephrasing = false;
 
         EntryRow(String clientName, TranscriptEntry entry) {
@@ -1806,11 +1806,22 @@ public final class LlmPanel extends JPanel {
                 if (thumb != null) {
                     JLabel picLabel = new JLabel(thumb);
                     picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
-                    picLabel.addMouseListener(toggle);
+                    picLabel.setToolTipText("Клик — копировать файл в буфер");
+                    picLabel.addMouseListener(new MouseAdapter() {
+                        @Override public void mouseClicked(MouseEvent e) {
+                            if (e.getButton() == MouseEvent.BUTTON1) {
+                                List<File> files = new ArrayList<>();
+                                collectImageFiles(entry, files);
+                                if (!files.isEmpty()) ClipboardUtils.copy(entry.getText(), files);
+                                else ClipboardUtils.copyText(entry.getText());
+                            }
+                        }
+                    });
                     imgWrap.add(picLabel, BorderLayout.WEST);
                 }
                 JLabel descLabel = new JLabel(entry.getText());
                 descLabel.setForeground(new Color(80, 80, 80));
+                descLabel.addMouseListener(toggle);
                 imgWrap.add(descLabel, BorderLayout.CENTER);
                 add(imgWrap, BorderLayout.CENTER);
                 textArea = null;
@@ -1834,7 +1845,7 @@ public final class LlmPanel extends JPanel {
                 textScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
                 richWrap.add(textScroll, BorderLayout.CENTER);
 
-                JPanel thumbsPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 6));
+                thumbsPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, 6, 6));
                 thumbsPanel.setOpaque(false);
                 for (TranscriptEntry.AttachedImage img : entry.getAttachedImages()) {
                     if (isTinyAttachedImage(img)) continue;
@@ -1846,15 +1857,22 @@ public final class LlmPanel extends JPanel {
 
                     JLabel picLabel = new JLabel(thumb);
                     picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
-                    picLabel.addMouseListener(toggle);
+                    String fileName = (img.getPath() != null && !img.getPath().isEmpty())
+                            ? new File(img.getPath()).getName()
+                            : img.getId();
+                    picLabel.setToolTipText("Клик — копировать файл: " + fileName);
+                    picLabel.addMouseListener(new MouseAdapter() {
+                        @Override public void mouseClicked(MouseEvent e) {
+                            if (e.getButton() == MouseEvent.BUTTON1) {
+                                copyAttachedImageFile(img);
+                            }
+                        }
+                    });
                     cell.add(picLabel, BorderLayout.CENTER);
 
                     JPanel bottom = new JPanel(new BorderLayout(2, 0));
                     bottom.setOpaque(false);
 
-                    String fileName = (img.getPath() != null && !img.getPath().isEmpty())
-                            ? new File(img.getPath()).getName()
-                            : img.getId();
                     String capStr = img.getId()
                             + (img.getWidth() > 0 ? " · " + img.getWidth() + "×" + img.getHeight() : "");
                     JLabel cap = new JLabel(capStr);
@@ -1864,6 +1882,9 @@ public final class LlmPanel extends JPanel {
                     cap.addMouseListener(toggle);
                     bottom.add(cap, BorderLayout.CENTER);
 
+                    JPanel imgButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+                    imgButtons.setOpaque(false);
+
                     JButton copyImgBtn = new JButton("📋");
                     copyImgBtn.setToolTipText("Копировать файл: " + fileName);
                     copyImgBtn.setFont(new Font("SansSerif", Font.PLAIN, 10));
@@ -1872,13 +1893,27 @@ public final class LlmPanel extends JPanel {
                     copyImgBtn.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
                     copyImgBtn.setMargin(new Insets(0, 2, 0, 2));
                     copyImgBtn.addActionListener(ev -> copyAttachedImageFile(img));
-                    bottom.add(copyImgBtn, BorderLayout.EAST);
+                    imgButtons.add(copyImgBtn);
+
+                    JButton deleteImgBtn = new JButton("🗑");
+                    deleteImgBtn.setToolTipText("Удалить картинку и ссылку на неё из текста");
+                    deleteImgBtn.setFont(new Font("SansSerif", Font.PLAIN, 10));
+                    deleteImgBtn.setFocusPainted(false);
+                    deleteImgBtn.setContentAreaFilled(false);
+                    deleteImgBtn.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
+                    deleteImgBtn.setMargin(new Insets(0, 2, 0, 2));
+                    deleteImgBtn.addActionListener(ev -> deleteAttachedImage(img, cell));
+                    imgButtons.add(deleteImgBtn);
+
+                    bottom.add(imgButtons, BorderLayout.EAST);
 
                     cell.add(bottom, BorderLayout.SOUTH);
                     thumbsPanel.add(cell);
                 }
                 if (thumbsPanel.getComponentCount() > 0) {
                     richWrap.add(thumbsPanel, BorderLayout.SOUTH);
+                } else {
+                    thumbsPanel.setVisible(false);
                 }
                 add(richWrap, BorderLayout.CENTER);
                 textArea = ta;
@@ -1898,6 +1933,36 @@ public final class LlmPanel extends JPanel {
             addMouseListener(toggle);
             updateSentState();
             refreshRowState();
+        }
+
+        private void deleteAttachedImage(TranscriptEntry.AttachedImage img, JPanel cell) {
+            if (img == null) return;
+            String fileName = (img.getPath() != null && !img.getPath().isEmpty())
+                    ? new File(img.getPath()).getName()
+                    : img.getId();
+
+            server.removeAttachedImage(clientName, entry, img);
+
+            attachedThumbCache.remove(entry.getId() + "|" + img.getId());
+
+            if (thumbsPanel != null) {
+                thumbsPanel.remove(cell);
+                if (thumbsPanel.getComponentCount() == 0) {
+                    thumbsPanel.setVisible(false);
+                }
+                thumbsPanel.revalidate();
+                thumbsPanel.repaint();
+            }
+            if (textArea != null) {
+                textArea.setText(entry.getText());
+            }
+            revalidate();
+            repaint();
+
+            if (responseStatusLabel != null) {
+                responseStatusLabel.setText("🗑 Картинка удалена: " + fileName);
+                responseStatusLabel.setForeground(new Color(180, 0, 0));
+            }
         }
 
         @Override public Dimension getMaximumSize() {

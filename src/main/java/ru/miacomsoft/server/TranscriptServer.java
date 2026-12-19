@@ -587,6 +587,28 @@ public class TranscriptServer {
         }
     }
 
+    /**
+     * Удаляет одно прикреплённое изображение из записи:
+     *  • убирает ссылку из текста записи (TranscriptEntry.removeAttachedImage);
+     *  • удаляет файл с диска;
+     *  • обновляет GUI.
+     */
+    public void removeAttachedImage(String clientName,
+                                    TranscriptEntry entry,
+                                    TranscriptEntry.AttachedImage img) {
+        if (entry == null || img == null) return;
+
+        boolean removed = entry.removeAttachedImage(img);
+        if (!removed) return;
+
+        notifyEntryChanged(clientName);
+        if (gui != null && clientName != null) {
+            gui.updateClientPanel(clientName);
+        }
+        // Уведомляем слушателей (LlmPanel), что запись изменилась
+        notifyFinalEntry(clientName, entry);
+    }
+
     public List<ChronologicalEntry> getAllClientsEntriesChronological() {
         List<ChronologicalEntry> result = new ArrayList<>();
         for (Map.Entry<String, ClientSession> e : clients.entrySet()) {
@@ -810,8 +832,6 @@ public class TranscriptServer {
                         }
                     }
 
-                    // Заменяем плейсхолдер в тексте на реальное имя сохранённого файла,
-                    // чтобы ссылка в тексте совпадала с именем файла-вложения.
                     if (imgId != null && !imgId.isEmpty()) {
                         text = text.replace("](" + imgId + ")", "](" + fileName + ")");
                         text = text.replace("[" + imgId + "]", "[" + fileName + "]");

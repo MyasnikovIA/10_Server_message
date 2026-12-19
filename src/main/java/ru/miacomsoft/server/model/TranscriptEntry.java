@@ -1,11 +1,13 @@
 package ru.miacomsoft.server.model;
 
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 public class TranscriptEntry {
 
@@ -180,6 +182,74 @@ public class TranscriptEntry {
     }
 
     /**
+     * Удаляет прикреплённое изображение:
+     *  • убирает его из attachedImages;
+     *  • удаляет все ссылки на него из text (Markdown ![alt](filename), [filename], [IMG_n], ...);
+     *  • удаляет файл с диска.
+     */
+    public boolean removeAttachedImage(AttachedImage img) {
+        if (img == null) return false;
+
+        boolean removed = false;
+        if (attachedImages != null) {
+            removed = attachedImages.remove(img);
+            if (!removed) {
+                removed = attachedImages.removeIf(x -> x != null &&
+                        (x.getId().equals(img.getId()) ||
+                                (x.getPath() != null && x.getPath().equals(img.getPath()))));
+            }
+            if (attachedImages.isEmpty()) {
+                attachedImages = null;
+            }
+        }
+        if (!removed) return false;
+
+        removeImageReferenceFromText(img);
+        deleteFileQuietly(img.getPath());
+        return true;
+    }
+
+    /**
+     * Удаляет из текста ссылки на изображение.
+     */
+    private void removeImageReferenceFromText(AttachedImage img) {
+        if (text == null || text.isEmpty()) return;
+
+        String fileName = "";
+        if (img.getPath() != null && !img.getPath().isEmpty()) {
+            try {
+                Path p = Paths.get(img.getPath());
+                if (p.getFileName() != null) fileName = p.getFileName().toString();
+            } catch (Exception ignored) {}
+        }
+        String imgId = img.getId();
+
+        String s = text;
+
+        if (!fileName.isEmpty()) {
+            // ![alt](filename)
+            s = s.replaceAll("!\\[[^\\]]*\\]\\(\\s*" + Pattern.quote(fileName) + "\\s*\\)", "");
+            // [filename] или [filename: alt]
+            s = s.replaceAll("\\[\\s*" + Pattern.quote(fileName) + "\\s*(?::[^\\]]*)?\\]", "");
+        }
+        if (imgId != null && !imgId.isEmpty()) {
+            // ![alt](IMG_n)
+            s = s.replaceAll("!\\[[^\\]]*\\]\\(\\s*" + Pattern.quote(imgId) + "\\s*\\)", "");
+            // [IMG_n] или [IMG_n: alt]
+            s = s.replaceAll("\\[\\s*" + Pattern.quote(imgId) + "\\s*(?::[^\\]]*)?\\]", "");
+        }
+
+        // Чистим висячие маркеры списка ("- " / "* " без текста)
+        s = s.replaceAll("(?m)^\\s*[-*]\\s*$", "");
+        // Схлопываем лишние пустые строки
+        s = s.replaceAll("\\n{3,}", "\n\n");
+        s = s.replaceAll("^\\s*\\n+", "").replaceAll("\\n+\\s*$", "");
+        s = s.trim();
+
+        this.text = s;
+    }
+
+    /**
      * Удаляет с диска все файлы изображений, связанные с этой записью.
      * Безопасно вызывать повторно (deleteIfExists).
      */
@@ -197,6 +267,7 @@ public class TranscriptEntry {
     }
 
     private static void deleteFileQuietly(String path) {
+        if (path == null || path.isEmpty()) return;
         try {
             boolean deleted = Files.deleteIfExists(Paths.get(path));
             if (deleted) {

@@ -350,12 +350,16 @@ public class ClientPanel extends JPanel {
             picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
             picLabel.setOpaque(true);
             picLabel.setBackground(Color.WHITE);
+            picLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            picLabel.setToolTipText("Клик — копировать файл в буфер обмена");
+            picLabel.addMouseListener(new MouseAdapter() {
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (e.getButton() == MouseEvent.BUTTON1) {
+                        copyEntryToClipboard(entry);
+                    }
+                }
+            });
             wrapper.add(picLabel, BorderLayout.CENTER);
-
-            MouseAdapter selectionAdapter = new MouseAdapter() {
-                @Override public void mouseClicked(MouseEvent e) { toggleEntrySelection(entry); }
-            };
-            picLabel.addMouseListener(selectionAdapter);
         } else {
             JLabel errLabel = new JLabel("🖼 [Изображение недоступно]");
             errLabel.setForeground(Color.GRAY);
@@ -408,64 +412,117 @@ public class ClientPanel extends JPanel {
         thumbsPanel.setBackground(bg);
         for (TranscriptEntry.AttachedImage img : entry.getAttachedImages()) {
             ImageIcon thumb = getAttachedThumbnail(entry, img);
-            if (thumb != null) {
-                JPanel cell = new JPanel(new BorderLayout(2, 2));
-                cell.setBackground(bg);
+            if (thumb == null) continue;
 
-                JLabel picLabel = new JLabel(thumb);
-                picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
-                picLabel.setOpaque(true);
-                picLabel.setBackground(Color.WHITE);
-                picLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-                picLabel.setToolTipText(img.getId()
-                        + (img.getAlt().isEmpty() ? "" : " — " + img.getAlt()));
-                cell.add(picLabel, BorderLayout.CENTER);
+            JPanel cell = new JPanel(new BorderLayout(2, 2));
+            cell.setBackground(bg);
 
-                JPanel bottom = new JPanel(new BorderLayout(2, 0));
-                bottom.setBackground(bg);
+            JLabel picLabel = new JLabel(thumb);
+            picLabel.setBorder(BorderFactory.createLineBorder(new Color(200, 200, 200)));
+            picLabel.setOpaque(true);
+            picLabel.setBackground(Color.WHITE);
+            picLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
 
-                String fileName = (img.getPath() != null && !img.getPath().isEmpty())
-                        ? new File(img.getPath()).getName()
-                        : img.getId();
-                String caption = img.getId()
-                        + (img.getWidth() > 0 ? " · " + img.getWidth() + "×" + img.getHeight() : "");
-                JLabel cap = new JLabel(caption);
-                cap.setFont(new Font("SansSerif", Font.PLAIN, 10));
-                cap.setForeground(Color.GRAY);
-                cap.setToolTipText(fileName);
-                bottom.add(cap, BorderLayout.CENTER);
+            String fileName = (img.getPath() != null && !img.getPath().isEmpty())
+                    ? new File(img.getPath()).getName()
+                    : img.getId();
+            picLabel.setToolTipText("Клик — копировать файл: " + fileName
+                    + (img.getAlt().isEmpty() ? "" : " (" + img.getAlt() + ")"));
+            picLabel.addMouseListener(new MouseAdapter() {
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (e.getButton() == MouseEvent.BUTTON1) {
+                        copyAttachedImageFile(img);
+                    }
+                }
+            });
+            cell.add(picLabel, BorderLayout.CENTER);
 
-                JButton copyImgBtn = new JButton("📋");
-                copyImgBtn.setToolTipText("Копировать файл: " + fileName);
-                copyImgBtn.setFont(new Font("SansSerif", Font.PLAIN, 10));
-                copyImgBtn.setFocusPainted(false);
-                copyImgBtn.setContentAreaFilled(false);
-                copyImgBtn.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
-                copyImgBtn.setMargin(new Insets(0, 2, 0, 2));
-                copyImgBtn.addActionListener(ev -> copyAttachedImageFile(img));
-                bottom.add(copyImgBtn, BorderLayout.EAST);
+            JPanel bottom = new JPanel(new BorderLayout(2, 0));
+            bottom.setBackground(bg);
 
-                cell.add(bottom, BorderLayout.SOUTH);
-                thumbsPanel.add(cell);
-            }
+            String caption = img.getId()
+                    + (img.getWidth() > 0 ? " · " + img.getWidth() + "×" + img.getHeight() : "");
+            JLabel cap = new JLabel(caption);
+            cap.setFont(new Font("SansSerif", Font.PLAIN, 10));
+            cap.setForeground(Color.GRAY);
+            cap.setToolTipText(fileName);
+            bottom.add(cap, BorderLayout.CENTER);
+
+            JPanel imgButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+            imgButtons.setBackground(bg);
+
+            JButton copyImgBtn = new JButton("📋");
+            copyImgBtn.setToolTipText("Копировать файл: " + fileName);
+            copyImgBtn.setFont(new Font("SansSerif", Font.PLAIN, 10));
+            copyImgBtn.setFocusPainted(false);
+            copyImgBtn.setContentAreaFilled(false);
+            copyImgBtn.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
+            copyImgBtn.setMargin(new Insets(0, 2, 0, 2));
+            copyImgBtn.addActionListener(ev -> copyAttachedImageFile(img));
+            imgButtons.add(copyImgBtn);
+
+            JButton deleteImgBtn = new JButton("🗑");
+            deleteImgBtn.setToolTipText("Удалить картинку и ссылку на неё из текста");
+            deleteImgBtn.setFont(new Font("SansSerif", Font.PLAIN, 10));
+            deleteImgBtn.setFocusPainted(false);
+            deleteImgBtn.setContentAreaFilled(false);
+            deleteImgBtn.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
+            deleteImgBtn.setMargin(new Insets(0, 2, 0, 2));
+            deleteImgBtn.addActionListener(ev ->
+                    deleteAttachedImage(entry, img, cell, thumbsPanel, textArea));
+            imgButtons.add(deleteImgBtn);
+
+            bottom.add(imgButtons, BorderLayout.EAST);
+
+            cell.add(bottom, BorderLayout.SOUTH);
+            thumbsPanel.add(cell);
         }
-        if (thumbsPanel.getComponentCount() > 0) wrapper.add(thumbsPanel, BorderLayout.SOUTH);
+        if (thumbsPanel.getComponentCount() > 0) {
+            wrapper.add(thumbsPanel, BorderLayout.SOUTH);
+        } else {
+            thumbsPanel.setVisible(false);
+        }
 
         MouseAdapter selectionAdapter = new MouseAdapter() {
             @Override public void mouseClicked(MouseEvent e) { toggleEntrySelection(entry); }
         };
         textArea.addMouseListener(selectionAdapter);
-        for (Component comp : thumbsPanel.getComponents()) {
-            comp.addMouseListener(selectionAdapter);
-            if (comp instanceof JPanel) {
-                for (Component inner : ((JPanel) comp).getComponents()) {
-                    if (inner instanceof JLabel) {
-                        inner.addMouseListener(selectionAdapter);
-                    }
-                }
-            }
-        }
+
         return wrapper;
+    }
+
+    private void deleteAttachedImage(TranscriptEntry entry,
+                                     TranscriptEntry.AttachedImage img,
+                                     JPanel cell,
+                                     JPanel thumbsPanel,
+                                     JTextArea textArea) {
+        if (entry == null || img == null) return;
+        String fileName = (img.getPath() != null && !img.getPath().isEmpty())
+                ? new File(img.getPath()).getName()
+                : img.getId();
+
+        server.removeAttachedImage(clientName, entry, img);
+        attachedThumbCache.remove(entry.getId() + "|" + img.getId());
+
+        if (thumbsPanel != null) {
+            thumbsPanel.remove(cell);
+            if (thumbsPanel.getComponentCount() == 0) {
+                thumbsPanel.setVisible(false);
+            }
+            thumbsPanel.revalidate();
+            thumbsPanel.repaint();
+        }
+        if (textArea != null) {
+            textArea.setText(entry.getText());
+            int textLen = entry.getText() == null ? 0 : entry.getText().length();
+            int approxRows = Math.max(3, Math.min(18,
+                    entry.getText().split("\n").length + textLen / 90));
+            textArea.setRows(approxRows);
+        }
+        revalidate();
+        repaint();
+
+        statusLabel.setText("Активен | 🗑 Картинка удалена: " + fileName);
     }
 
     private void copyAttachedImageFile(TranscriptEntry.AttachedImage img) {
