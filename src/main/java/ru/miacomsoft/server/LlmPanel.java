@@ -610,31 +610,59 @@ public final class LlmPanel extends JPanel {
         });
     }
 
+    // ============================================================
+    //  КОПИРОВАНИЕ: ТОЛЬКО ТЕКСТ СО ССЫЛКАМИ (кроме одиночной картинки)
+    // ============================================================
+
     private void copySelectedInOrder(EntryRow fallbackRow) {
         List<EntryRow> list = new ArrayList<>(selectionOrder);
         list.removeIf(r -> r == null || !entryRows.contains(r));
 
-        StringBuilder sb = new StringBuilder();
-        List<File> files = new ArrayList<>();
-
         if (list.isEmpty()) {
             if (fallbackRow != null) {
-                sb.append(fallbackRow.entry.getText());
-                collectImageFiles(fallbackRow.entry, files);
+                TranscriptEntry e = fallbackRow.entry;
+                if (e.isImage()) {
+                    List<File> files = new ArrayList<>();
+                    collectImageFiles(e, files);
+                    if (!files.isEmpty()) {
+                        ClipboardUtils.copy(e.getText(), files);
+                    } else {
+                        ClipboardUtils.copyText(e.getText());
+                    }
+                } else {
+                    ClipboardUtils.copyText(e.getText());
+                }
+                responseStatusLabel.setText("📋 Скопировано: " + e.getText());
+                responseStatusLabel.setForeground(new Color(46, 125, 50));
             }
-        } else {
-            for (int i = 0; i < list.size(); i++) {
-                if (i > 0) sb.append("\n\n");
-                TranscriptEntry e = list.get(i).entry;
-                sb.append(e.getText());
-                collectImageFiles(e, files);
-            }
+            return;
         }
-        if (sb.length() == 0) return;
 
-        ClipboardUtils.copy(sb.toString(), files);
+        if (list.size() == 1 && list.get(0).entry.isImage()) {
+            TranscriptEntry e = list.get(0).entry;
+            List<File> files = new ArrayList<>();
+            collectImageFiles(e, files);
+            if (!files.isEmpty()) {
+                ClipboardUtils.copy(e.getText(), files);
+            } else {
+                ClipboardUtils.copyText(e.getText());
+            }
+            responseStatusLabel.setText("📋 Файл скопирован: " + e.getText());
+            responseStatusLabel.setForeground(new Color(46, 125, 50));
+            return;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append("\n\n");
+            sb.append(list.get(i).entry.getText());
+        }
+        String text = sb.toString().trim();
+        if (text.isEmpty()) return;
+
+        ClipboardUtils.copyText(text);
         responseStatusLabel.setText(
-                "📋 Скопировано (" + sb.length() + " симв., файлов: " + files.size() + ")");
+                "📋 Скопирован текст (" + text.length() + " симв., " + list.size() + " сообщ.)");
         responseStatusLabel.setForeground(new Color(46, 125, 50));
     }
 
@@ -700,12 +728,10 @@ public final class LlmPanel extends JPanel {
         }
 
         StringBuilder entriesBuf = new StringBuilder();
-        List<File> files = new ArrayList<>();
         for (int i = 0; i < selected.size(); i++) {
             if (i > 0) entriesBuf.append("\n\n");
             TranscriptEntry e = selected.get(i).entry;
             entriesBuf.append(e.getText());
-            collectImageFiles(e, files);
         }
 
         StringBuilder result = new StringBuilder();
@@ -722,11 +748,12 @@ public final class LlmPanel extends JPanel {
             return;
         }
 
-        ClipboardUtils.copy(finalText, files);
+        // ТОЛЬКО ТЕКСТ — без файлов, чтобы при вставке в другую LLM вставился текст со ссылками
+        ClipboardUtils.copyText(finalText);
 
         responseStatusLabel.setText(
                 "📋 Запрос скопирован в буфер (" + finalText.length() + " симв., " +
-                        selected.size() + " сообщ., файлов: " + files.size() + ")");
+                        selected.size() + " сообщ.). Картинки копируйте кнопкой 📋 у каждой.");
         responseStatusLabel.setForeground(new Color(46, 125, 50));
     }
 
@@ -1714,7 +1741,7 @@ public final class LlmPanel extends JPanel {
             actions.setOpaque(false);
 
             copyBtn = new JButton("📋");
-            copyBtn.setToolTipText("Копировать (картинка — как файл; текст — с ссылками)");
+            copyBtn.setToolTipText("Копировать текст со ссылками (для rich), либо файл (для одиночной картинки)");
             copyBtn.setFocusPainted(false);
             copyBtn.setContentAreaFilled(false);
             copyBtn.setBorder(BorderFactory.createEmptyBorder(2, 5, 2, 5));

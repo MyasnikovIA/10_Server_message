@@ -8,11 +8,15 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Копирование в системный буфер обмена текста и/или файлов.
+ * Копирование в системный буфер обмена.
  *
- * Transferable поддерживает одновременно stringFlavor и javaFileListFlavor:
- *   • в проводнике / загрузчике файлов (браузер) вставятся файлы с их именами;
- *   • в текстовом поле вставится текст (markdown-ссылки / имя файла).
+ * Важно:
+ *  • Для картинок используется ТОЛЬКО файловый flavor (CF_HDROP / javaFileListFlavor)
+ *    с именем файла в stringFlavor (без Markdown-разметки ![alt](...)),
+ *    чтобы при вставке в LLM/браузер передавался именно файл с оригинальным именем,
+ *    а не растровая картинка (CF_DIB/imageFlavor).
+ *  • Для составных сообщений (текст + файлы) передаются оба flavor:
+ *    текст (со ссылками) + список файлов.
  */
 public final class ClipboardUtils {
 
@@ -23,19 +27,17 @@ public final class ClipboardUtils {
     }
 
     /**
-     * Копирует один файл изображения + Markdown-ссылку на него.
-     * Если file == null, но известен fallbackFileName — копирует только текст-ссылку.
+     * Копирует один файл-картинку + имя файла как текстовый fallback.
+     * НЕ кладёт imageFlavor / CF_DIB и НЕ кладёт Markdown-ссылку ![alt](name),
+     * чтобы браузер/LLM вставляли именно файл с именем rich_...png.
      */
     public static void copyFile(File file, String altText, String fallbackFileName) {
         if (file != null && file.exists() && file.isFile()) {
             String name = file.getName();
-            String alt = altText == null ? "" : altText.replace("]", " ");
-            String md = "![" + alt + "](" + name + ")";
-            copy(md, Collections.singletonList(file));
+            // stringFlavor = только имя файла (не Markdown), javaFileListFlavor = сам файл
+            copy(name, Collections.singletonList(file));
         } else if (fallbackFileName != null && !fallbackFileName.isEmpty()) {
-            String alt = altText == null ? "" : altText.replace("]", " ");
-            String md = "![" + alt + "](" + fallbackFileName + ")";
-            copy(md, null);
+            copy(fallbackFileName, null);
         }
     }
 
@@ -56,6 +58,7 @@ public final class ClipboardUtils {
                 if (existingFiles.isEmpty()) {
                     return new DataFlavor[]{ DataFlavor.stringFlavor };
                 }
+                // Файловый flavor идёт первым, imageFlavor НЕ добавляется
                 return new DataFlavor[]{
                         DataFlavor.javaFileListFlavor,
                         DataFlavor.stringFlavor

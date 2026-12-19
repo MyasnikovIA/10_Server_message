@@ -248,7 +248,7 @@ public class ClientPanel extends JPanel {
         actionsPanel.setBackground(panel.getBackground());
 
         JButton copyBtn = new JButton("📋");
-        copyBtn.setToolTipText("Копировать (картинка — как файл; текст — с ссылками)");
+        copyBtn.setToolTipText("Копировать текст (или файл для одиночной картинки)");
         copyBtn.setFont(new Font("SansSerif", Font.PLAIN, 11));
         copyBtn.setFocusPainted(false);
         copyBtn.setContentAreaFilled(false);
@@ -577,9 +577,17 @@ public class ClientPanel extends JPanel {
     }
 
     private void copyEntryToClipboard(TranscriptEntry entry) {
-        List<File> files = new ArrayList<>();
-        collectImageFiles(entry, files);
-        ClipboardUtils.copy(entry.getText(), files);
+        if (entry.isImage()) {
+            List<File> files = new ArrayList<>();
+            collectImageFiles(entry, files);
+            if (!files.isEmpty()) {
+                ClipboardUtils.copy(entry.getText(), files);
+            } else {
+                ClipboardUtils.copyText(entry.getText());
+            }
+        } else {
+            ClipboardUtils.copyText(entry.getText());
+        }
         lastCopiedText = entry.getText();
         statusLabel.setText("Активен | ✅ Запись скопирована");
     }
@@ -594,19 +602,31 @@ public class ClientPanel extends JPanel {
         List<TranscriptEntry> selected = session.getSelectedEntriesInOrder();
         if (selected.isEmpty()) return;
 
+        if (selected.size() == 1 && selected.get(0).isImage()) {
+            TranscriptEntry e = selected.get(0);
+            List<File> files = new ArrayList<>();
+            collectImageFiles(e, files);
+            if (!files.isEmpty()) {
+                ClipboardUtils.copy(e.getText(), files);
+            } else {
+                ClipboardUtils.copyText(e.getText());
+            }
+            lastCopiedText = e.getText();
+            statusLabel.setText("Активен | 📋 Файл скопирован");
+            return;
+        }
+
         StringBuilder sb = new StringBuilder();
-        List<File> files = new ArrayList<>();
         int count = 0;
         for (TranscriptEntry entry : selected) {
             if (count > 0) sb.append("\n\n");
             sb.append("[").append(clientName).append("]: ").append(entry.getText());
-            collectImageFiles(entry, files);
             count++;
         }
         String text = sb.toString();
 
         if (!text.isEmpty() && !text.equals(lastCopiedText)) {
-            ClipboardUtils.copy(text, files);
+            ClipboardUtils.copyText(text);
             lastCopiedText = text;
             int selCount = selected.size();
             statusLabel.setText("Активен | Записей: " + session.getEntries().size() +
@@ -656,16 +676,22 @@ public class ClientPanel extends JPanel {
         }
 
         List<TranscriptEntry> selected = session.getSelectedEntriesInOrder();
-        List<File> files = new ArrayList<>();
-        for (TranscriptEntry entry : selected) {
-            collectImageFiles(entry, files);
+        if (selected.size() == 1 && selected.get(0).isImage()) {
+            List<File> files = new ArrayList<>();
+            collectImageFiles(selected.get(0), files);
+            if (!files.isEmpty()) {
+                ClipboardUtils.copy(selected.get(0).getText(), files);
+            } else {
+                ClipboardUtils.copyText(selected.get(0).getText());
+            }
+        } else {
+            ClipboardUtils.copyText(text);
         }
 
-        ClipboardUtils.copy(text, files);
         lastCopiedText = text;
         long count = selected.size();
         JOptionPane.showMessageDialog(this,
-                "Скопировано " + count + " записей в порядке выбора (файлов: " + files.size() + ")",
+                "Скопировано " + count + " записей в порядке выбора",
                 "Успех", JOptionPane.INFORMATION_MESSAGE);
     }
 
